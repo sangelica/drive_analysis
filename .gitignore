@@ -1,0 +1,13 @@
+# Secrets and local settings
+.env
+
+# Python virtual environment and caches
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+# Local files
+data/csv/see_data.ipynb
+
+# macOS Finder metadata
+.DS_Store
