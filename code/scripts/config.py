@@ -31,12 +31,13 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 CSV_DIR = DATA_DIR / "csv"
 PARQUET_DIR = DATA_DIR / "parquet"
 ZIP_DIR = DATA_DIR / "zip"
+MANIFEST_DIR = DATA_DIR / "manifest"
 
 # S3 settings
 BUCKET = os.environ.get("DRIVE_BUCKET")
 if not BUCKET:
     raise ValueError(f"DRIVE_BUCKET is not set in {ENV_PATH} or the environment")
 
-RAW_PREFIX = os.environ.get("RAW_PREFIX", "2013/")
-CURATED_PREFIX = os.environ.get("CURATED_PREFIX", "curated/")
+RAW_PREFIX = os.environ.get("RAW_PREFIX", "raw/drivestats/")
+CURATED_PREFIX = os.environ.get("CURATED_PREFIX", "curated/drivestats/")
 CURATED_TEMP_PREFIX = os.environ.get("CURATED_TEMP_PREFIX", "curated_temp/")

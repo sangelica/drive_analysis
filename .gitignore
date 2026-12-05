@@ -8,6 +8,19 @@ __pycache__/
 
 # Local files
 data/csv/see_data.ipynb
+# Quarter ZIPs: 270 MB+, over GitHub's 100 MB file limit
+data/zip/
+# Local Parquet output: a full quarter is ~310 MB
+data/parquet/year=*/
+
+# Claude Code local settings
+.claude/
 
 # macOS Finder metadata
 .DS_Store
+
+# VS Code workspace files (local editor setup)
+*.code-workspace
+
+# Vim swap files
+*.swp

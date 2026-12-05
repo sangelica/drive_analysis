@@ -1,13 +1,11 @@
 import io
-import sys
 import zipfile
+import pandas as pd
+import boto3
+import argparse
+
 from pathlib import Path
 
-import pandas as pd
-import pyarrow.parquet as pq
-import boto3
-
-from config import CSV_DIR, PARQUET_DIR, ZIP_DIR, BUCKET, RAW_PREFIX, CURATED_PREFIX
 
 
 def list_csv_files(zf):
@@ -195,25 +193,34 @@ def upload_to_s3(s3, bucket, s3_prefix, prefix, parquet_data):
     # put_object sends the bytes in one request; fine for one day's file
     # (a few MB). It raises botocore's ClientError on failure (no access,
     # bucket missing), which stops the run.
+    bucket = bucket.removeprefix("s3://").strip("/")
     s3.put_object(Bucket=bucket, Key=key, Body=parquet_data)
     return f"s3://{bucket}/{key}"
 
 
 def zip_to_parquet(zip_file_path, parquet_file_path=None, max_files=None,
-                   s3_prefix=None, bucket=BUCKET):
+                   bucket=None, s3_prefix=None):
     """Convert a zipped CSV file to Parquet format.
 
     The ZIP holds one CSV per day; each day is processed on its own, so only
     one day's DataFrame is in memory at a time.
 
     Args:
-        zip_file_path: Path to the quarter's ZIP, e.g. data/zip/data_Q1_2016.zip.
+        zip_file_path: The quarter's ZIP: a local path such as
+            data/zip/data_Q1_2016.zip, or an open binary file such as
+            fs.open("s3://<bucket>/raw/drivestats/data_Q1_2016.zip", "rb") in Glue.
+
         parquet_file_path: Folder for the Parquet output; None skips saving locally.
         max_files: Process only the first N CSVs, for testing; None means all.
         s3_prefix: Root "folder" in the bucket to upload to, e.g.
             'curated/drivestats/'; None (the default) skips the upload.
         bucket: S3 bucket name; defaults to DRIVE_BUCKET from .env.
+    Returns:
+        manifest: a dict of date - rows read key pairs,
+        e.g. {'2016-01-01': 1000000, '2016-01-02': 1000000, ...}.
     """
+    manifest = {}
+
     # One client for the whole run, created only if we upload.
     s3 = boto3.client("s3") if s3_prefix is not None else None
 
@@ -221,7 +228,7 @@ def zip_to_parquet(zip_file_path, parquet_file_path=None, max_files=None,
         # Step 1
         # There will be a loop on csv files in the zip file
         names = list_csv_files(zf)
-        print(f"{len(names)} CSV files in {Path(zip_file_path).name}")
+        print(f"{len(names)} CSV files in the ZIP")
 
         for name in names[:max_files]:  # names[:None] keeps every name
             day = Path(name).stem  # 'data_Q1_2016/2016-01-01.csv' -> '2016-01-01'
@@ -230,7 +237,7 @@ def zip_to_parquet(zip_file_path, parquet_file_path=None, max_files=None,
             # Read one csv file from the zip file into a DataFrame
             # input: csv file, output: DF
             df = read_csv_from_zip(zf, name)
-            print(f"{day}: {len(df)} rows, {len(df.columns)} columns {df['failure'].sum()}")
+            print(f"{day}: {len(df)} rows, {len(df.columns)} columns")
 
             # Transform the dataframe
             # Step 3
@@ -250,30 +257,113 @@ def zip_to_parquet(zip_file_path, parquet_file_path=None, max_files=None,
                 path = save_local(parquet_file_path, prefix, parquet_data)
                 print(f"{day}: saved {path} ({len(parquet_data) / 1e6:.1f} MB)")
 
-                # import pyarrow.parquet as pq
-
-                # pf = pq.ParquetFile(path)          # raises ArrowInvalid if the file is broken or isn't Parquet
-                # print(pf.metadata)                 # rows, row groups, columns, created_by
-                # pf.read()                          # reads every page; fails on corrupt data
-                # print(f"{day}: Parquet file is valid")
-
-
             # Step 5
             # Upload the Parquet file to S3 bucket.
             #input: parquet buffer, output: parquet file in S3 bucket
-            if s3 is not None:
+            if s3 is not None and bucket is not None:
                 uri = upload_to_s3(s3, bucket, s3_prefix, prefix, parquet_data)
                 print(f"{day}: uploaded {uri}")
 
-def main():
-    # test values in config file by printing them
-    print(f"CSV_DIR: {CSV_DIR}")
-    print(f"PARQUET_DIR: {PARQUET_DIR}")
-    print(f"BUCKET: {BUCKET}")
-    print(f"RAW_PREFIX: {RAW_PREFIX}")
-    print(f"CURATED_PREFIX: {CURATED_PREFIX}")
+            manifest[day] = len(df)  # for the manifest, record how many rows we read
 
-    zip_to_parquet(ZIP_DIR / "data_Q1_2016.zip", PARQUET_DIR, max_files=2, s3_prefix=CURATED_PREFIX, bucket=BUCKET)
+        return manifest
+
+
+def parse_args(zip_dir, parquet_dir, bucket, s3_prefix, argv=None):
+    """Read zip_to_parquet's options from the command line.
+
+    Every option is optional: one that isn't given keeps the default shown
+    in --help, so running the script with no arguments behaves as before.
+
+    Args:
+        zip_dir: Directory containing the ZIP files.
+        parquet_dir: Directory for the output Parquet files.
+        bucket: S3 bucket name.
+        s3_prefix: Prefix for the S3 object keys.
+        argv: Argument list to parse; None (the default) reads sys.argv.
+
+    Returns:
+        An argparse.Namespace with zip, parquet_dir, max_files, bucket and s3_prefix.
+    """
+    parser = argparse.ArgumentParser(
+        description="Convert a Backblaze quarter ZIP to daily Parquet files.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,  # show defaults in --help
+    )
+    parser.add_argument(
+        "--zip", type=Path, default=zip_dir / "test_zip.zip",
+        help="Quarter ZIP to convert; a bare file name is looked up in ZIP_DIR",
+    )
+    parser.add_argument(
+        "--parquet_dir", type=Path, default=parquet_dir,
+        help="Local folder for the Parquet files",
+    )
+    parser.add_argument(
+        "--no-local", action="store_true",
+        help="Don't save Parquet files locally (ignores --parquet_dir)",
+    )
+    parser.add_argument(
+        "--max-files", type=int, default=2,
+        help="Convert only the first N days; 0 means every day",
+    )
+    parser.add_argument(
+        "--bucket", default=bucket,
+        help="S3 bucket to upload to",
+    )
+    parser.add_argument(
+        "--s3-prefix", default=s3_prefix,
+        help="Root folder in the bucket, ending in '/'",
+    )
+    parser.add_argument(
+        "--no-upload", action="store_true",
+        help="Don't upload to S3 (ignores --bucket and --s3-prefix)",
+    )
+    args = parser.parse_args(argv)
+
+    # A bare file name such as 'data_Q1_2017.zip' means zip_dir/data_Q1_2017.zip.
+    if (zip_dir / args.zip).exists():
+        args.zip = zip_dir / args.zip
+    else:
+        parser.error(f"ZIP not found: {args.zip}")  # prints usage and exits
+
+    # Turn the opt-out flags and 0 into the None that zip_to_parquet expects.
+    if args.no_local:
+        args.parquet_dir = None
+    if args.no_upload:
+        args.bucket = None
+        args.s3_prefix = None
+    if args.max_files == 0:
+        args.max_files = None
+    return args
+
+
+# main function for testing locally
+def main():
+    from config import PARQUET_DIR, ZIP_DIR, BUCKET, CURATED_PREFIX
+
+    args = parse_args(
+        zip_dir=ZIP_DIR,
+        parquet_dir=PARQUET_DIR,
+        bucket=BUCKET,
+        s3_prefix=CURATED_PREFIX
+    )
+
+    # test values in config file by printing them
+    print(f"args.zip: {args.zip}")
+    print(f"args.parquet_dir: {args.parquet_dir}")
+    print(f"args.bucket: {args.bucket}")
+    print(f"args.s3_prefix: {args.s3_prefix}")
+    print(f"args.max_files: {args.max_files}")
+
+    manifest = zip_to_parquet(
+        args.zip,
+        args.parquet_dir,
+        max_files=args.max_files,
+        bucket=args.bucket,
+        s3_prefix=args.s3_prefix,
+    )
+    print(f"{len(manifest)} days, {sum(manifest.values()):,} rows")
+
+    return manifest
 
 
 if __name__ == "__main__":
