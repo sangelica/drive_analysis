@@ -12,6 +12,8 @@ data/csv/see_data.ipynb
 data/zip/
 # Local Parquet output: a full quarter is ~310 MB
 data/parquet/year=*/
+# Full-size daily CSVs at the data/ root: ~120 MB each, over GitHub's 100 MB limit
+data/*.csv
 
 # Claude Code local settings
 .claude/
