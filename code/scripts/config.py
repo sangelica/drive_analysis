@@ -41,3 +41,24 @@ if not BUCKET:
 RAW_PREFIX = os.environ.get("RAW_PREFIX", "raw/drivestats/")
 CURATED_PREFIX = os.environ.get("CURATED_PREFIX", "curated/drivestats/")
 CURATED_TEMP_PREFIX = os.environ.get("CURATED_TEMP_PREFIX", "curated_temp/")
+MANIFEST_PREFIX = os.environ.get("MANIFEST_PREFIX", "_manifests/drivestats/")
+REPORT_PREFIX = os.environ.get("REPORT_PREFIX", "reports/drivestats/")
+
+# Report settings (drive_report.py, run_report.py, the Streamlit app)
+SQL_DIR = ROOT / "code" / "athena_sql"
+SMART_CSV = ROOT / "docs" / "smart_attributes.csv"
+ATHENA_WORKGROUP = os.environ.get("ATHENA_WORKGROUP", "primary")
+# Where Athena writes query results, e.g. 's3://<bucket>/athena-results/'.
+# None uses the location already set on the workgroup.
+ATHENA_OUTPUT = os.environ.get("ATHENA_OUTPUT")
+# Who runs the model that writes the text: 'bedrock' or 'anthropic' (the Claude API).
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "bedrock")
+# Model ID for that provider, e.g. 'au.anthropic.claude-haiku-5-5' (Bedrock) or
+# 'claude-haiku-5-5' (Claude API). Checked when a report is made, not here,
+# so scripts that don't write reports still run without it.
+MODEL_ID_SETTING = "ANTHROPIC_MODEL_ID" if LLM_PROVIDER == "anthropic" else "BEDROCK_MODEL_ID"
+MODEL_ID = os.environ.get(MODEL_ID_SETTING)
+# Region for Bedrock if the model isn't offered in your default AWS region; None uses the default.
+BEDROCK_REGION = os.environ.get("BEDROCK_REGION")
+# The Claude API key is not read here: the anthropic library reads ANTHROPIC_API_KEY
+# from the environment, which load_env() fills from .env.

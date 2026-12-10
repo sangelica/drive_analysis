@@ -27,10 +27,15 @@ Pipeline: EventBridge Scheduler (weekly) → Lambda `check_and_ingest` streams t
   - A script's docstring says what it does in general.
   - A comment about setup or a tool option says what the reader must do and why, not just the option's name, e.g. "zip_to_parquet.py must be uploaded to S3 and listed in the job's --extra-py-files, so Glue can import it", not "attached with --extra-py-files".
 
+## Documentation conventions
+- For readmes and documentation, use complete sentences whenever possible. Do not use semicolons to separate phrases in sentences.
+
 ## Layout
 
 - `code/scripts/config.py`: local paths and settings
 - `code/scripts/`: notebooks (`to_parquet.ipynb`, `zip_to_parquet.ipynb`)
+- `code/scripts/drive_report.py`: Bedrock report logic (Athena facts, then Bedrock text). No UI code and no `config` import, so it can move to a Lambda
+- `code/app/`: Streamlit app (UI only, calls `drive_report.py`)
 - `code/athena_sql/`: Athena DDL and queries
 - `data/csv/`, `data/parquet/`, `data/zip/`: local data copies
 - `docs/`: plans

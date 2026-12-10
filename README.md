@@ -269,7 +269,8 @@ drive_analysis/
 │   │   ├── 06_compare_failure_cnt_csv_parquet.sql   # Phase 1: EXCEPT check, expects 0 rows
 │   │   ├── 07_create_drivestats.sql                 # Phase 2: partitioned drivestats table
 │   │   ├── 08_partition_test_date_only.sql          # Phase 2 experiment: query A, date filter only
-│   │   └── 09_partition_test_with_partition.sql     # Phase 2 experiment: query B, plus year and month
+│   │   ├── 09_partition_test_with_partition.sql     # Phase 2 experiment: query B, plus year and month
+│   │   └── 10_ to 13_report_*.sql                   # Bedrock report: facts for one quarter
 │   ├── scripts/
 │   │   ├── config.py                # local paths and settings
 │   │   ├── to_parquet.ipynb         # prototyping only (Phase 1): CSV → typed Parquet
@@ -277,7 +278,11 @@ drive_analysis/
 │   │   ├── zip_to_parquet.ipynb     # prototyping only: notebook version of zip_to_parquet.py
 │   │   ├── glue_convert_quarter.py  # Phase 2: Glue job entry script
 │   │   ├── check_and_ingest.py      # Phase 2: Lambda that checks for and downloads new quarters
-│   │   └── gen_drivestats_ddl.py    # Phase 2: writes 07_create_drivestats.sql
+│   │   ├── gen_drivestats_ddl.py    # Phase 2: writes 07_create_drivestats.sql
+│   │   ├── drive_report.py          # Bedrock report: Athena facts, then Bedrock-written text
+│   │   └── run_report.py            # Bedrock report: command line, saves the report to S3
+│   ├── app/
+│   │   └── streamlit_app.py         # Bedrock report: Streamlit app (run locally)
 │   └── test/                        # pytest code/test -v
 ├── data/                            # local copies of the data
 │   ├── csv/                         # sample daily CSV files

@@ -23,6 +23,7 @@ data/*.csv
 
 # VS Code workspace files (local editor setup)
 *.code-workspace
+.vscode/
 
 # Vim swap files
 *.swp

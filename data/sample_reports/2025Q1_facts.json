@@ -1,0 +1,181 @@
+{
+ "quarter": "2025Q1",
+ "min_drive_days": 50000,
+ "definitions": {
+  "drive_days": "One drive running for one day; one row in the table.",
+  "failures": "Drives that failed. failure = 1 only on a drive's last day, so this is also the number of failed drives.",
+  "afr_pct": "Annualised failure rate in percent: failures / (drive_days / 365) x 100, i.e. failures per 100 drive-years.",
+  "pct_smart_N_raw_nonzero": "Share of drive-days, in percent, on which SMART attribute N had a raw value above 0."
+ },
+ "totals": [
+  {
+   "drive_days": 27799986,
+   "days": 90,
+   "avg_drives_per_day": 308889,
+   "failures": 1067,
+   "afr_pct": 1.4
+  }
+ ],
+ "by_model": [
+  {
+   "model": "ST12000NM0007",
+   "drive_days": 92483,
+   "failures": 24,
+   "afr_pct": 9.47
+  },
+  {
+   "model": "ST14000NM0138",
+   "drive_days": 117692,
+   "failures": 22,
+   "afr_pct": 6.82
+  },
+  {
+   "model": "HGST HUH721212ALN604",
+   "drive_days": 911546,
+   "failures": 124,
+   "afr_pct": 4.97
+  },
+  {
+   "model": "ST10000NM0086",
+   "drive_days": 92767,
+   "failures": 12,
+   "afr_pct": 4.72
+  },
+  {
+   "model": "ST8000NM0055",
+   "drive_days": 1212798,
+   "failures": 109,
+   "afr_pct": 3.28
+  },
+  {
+   "model": "HGST HUH721212ALE604",
+   "drive_days": 1197864,
+   "failures": 93,
+   "afr_pct": 2.83
+  },
+  {
+   "model": "ST8000DM002",
+   "drive_days": 814279,
+   "failures": 51,
+   "afr_pct": 2.29
+  },
+  {
+   "model": "ST12000NM0008",
+   "drive_days": 1714395,
+   "failures": 104,
+   "afr_pct": 2.21
+  },
+  {
+   "model": "TOSHIBA MG08ACA16TE",
+   "drive_days": 531040,
+   "failures": 23,
+   "afr_pct": 1.58
+  },
+  {
+   "model": "TOSHIBA MG08ACA16TEY",
+   "drive_days": 464361,
+   "failures": 19,
+   "afr_pct": 1.49
+  },
+  {
+   "model": "WDC WUH721816ALE6L0",
+   "drive_days": 271090,
+   "failures": 11,
+   "afr_pct": 1.48
+  },
+  {
+   "model": "TOSHIBA MG07ACA14TA",
+   "drive_days": 3385931,
+   "failures": 133,
+   "afr_pct": 1.43
+  },
+  {
+   "model": "ST14000NM001G",
+   "drive_days": 951836,
+   "failures": 37,
+   "afr_pct": 1.42
+  },
+  {
+   "model": "HGST HUH728080ALE600",
+   "drive_days": 97312,
+   "failures": 3,
+   "afr_pct": 1.13
+  },
+  {
+   "model": "ST24000NM002H",
+   "drive_days": 230406,
+   "failures": 7,
+   "afr_pct": 1.11
+  },
+  {
+   "model": "TOSHIBA MG07ACA14TEY",
+   "drive_days": 70137,
+   "failures": 2,
+   "afr_pct": 1.04
+  },
+  {
+   "model": "WDC WUH721414ALE6L4",
+   "drive_days": 771991,
+   "failures": 21,
+   "afr_pct": 0.99
+  },
+  {
+   "model": "TOSHIBA MG08ACA16TA",
+   "drive_days": 3616128,
+   "failures": 94,
+   "afr_pct": 0.95
+  },
+  {
+   "model": "ST12000NM001G",
+   "drive_days": 1186197,
+   "failures": 26,
+   "afr_pct": 0.8
+  },
+  {
+   "model": "WDC WUH722222ALE6L4",
+   "drive_days": 2870372,
+   "failures": 56,
+   "afr_pct": 0.71
+  }
+ ],
+ "by_month": [
+  {
+   "month": 1,
+   "drive_days": 9458440,
+   "failures": 377,
+   "afr_pct": 1.45
+  },
+  {
+   "month": 2,
+   "drive_days": 8663739,
+   "failures": 322,
+   "afr_pct": 1.36
+  },
+  {
+   "month": 3,
+   "drive_days": 9677807,
+   "failures": 368,
+   "afr_pct": 1.39
+  }
+ ],
+ "smart_signals": [
+  {
+   "drive_day_type": "failure day",
+   "drive_days": 1067,
+   "pct_smart_5_raw_nonzero": 66.13,
+   "pct_smart_187_raw_nonzero": 88.34,
+   "pct_smart_188_raw_nonzero": 46.62,
+   "pct_smart_197_raw_nonzero": 67.18,
+   "pct_smart_198_raw_nonzero": 45.57
+  },
+  {
+   "drive_day_type": "other days",
+   "drive_days": 27798919,
+   "pct_smart_5_raw_nonzero": 4.25,
+   "pct_smart_187_raw_nonzero": 3.96,
+   "pct_smart_188_raw_nonzero": 5.83,
+   "pct_smart_197_raw_nonzero": 1.6,
+   "pct_smart_198_raw_nonzero": 1.09
+  }
+ ]
+}
