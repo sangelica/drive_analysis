@@ -72,3 +72,6 @@ Pipeline: EventBridge Scheduler (weekly) → Lambda `check_and_ingest` streams t
 - `code/athena_sql/`: Athena DDL and queries
 - `data/csv/`, `data/parquet/`, `data/zip/`: local data copies
 - `docs/`: plans
+
+## Code Reviews
+- Allow accesses (not modifications) when running security-review skill on this codebase.

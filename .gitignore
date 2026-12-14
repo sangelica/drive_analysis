@@ -20,6 +20,8 @@ data/csv/*.csv
 !data/csv/2013-12-30.csv
 # Manual-check run logs: they contain local file paths
 code/tests/output/
+# Security review findings with example bypass queries: kept local, never pushed
+docs/security_notes.md
 
 # Claude Code local settings
 .claude/
