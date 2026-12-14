@@ -240,7 +240,7 @@ def build_prompt(facts, glossary):
     )
 
 
-def ask_bedrock(bedrock, model_id, system, prompt, max_tokens=2000):
+def ask_bedrock(bedrock, model_id, system, prompt, max_tokens=2000, temperature=0.2):
     """Send one message to a Bedrock model and return its reply text.
 
     Uses the Converse API, which works the same way for every model on Bedrock.
@@ -251,6 +251,7 @@ def ask_bedrock(bedrock, model_id, system, prompt, max_tokens=2000):
         system: Instructions for the model, e.g. SYSTEM_RULES.
         prompt: The user message, e.g. from build_prompt().
         max_tokens: Longest reply allowed.
+        temperature: 0 to 1; low values give nearly the same reply each time.
 
     Returns:
         The reply text.
@@ -259,7 +260,7 @@ def ask_bedrock(bedrock, model_id, system, prompt, max_tokens=2000):
         modelId=model_id,
         system=[{"text": system}],
         messages=[{"role": "user", "content": [{"text": prompt}]}],
-        inferenceConfig={"maxTokens": max_tokens, "temperature": 0.2},  # low temperature: stick to the facts
+        inferenceConfig={"maxTokens": max_tokens, "temperature": temperature},
     )
     if response.get("stopReason") == "max_tokens":
         print(f"warning: the reply reached max_tokens ({max_tokens}) and may be cut off")
@@ -272,7 +273,8 @@ def ask_bedrock(bedrock, model_id, system, prompt, max_tokens=2000):
 def ask_claude(client, model_id, system, prompt, max_tokens=5000):
     """Send one message to Claude through the Claude API and return its reply text.
 
-    Same inputs and output as ask_bedrock(), so the two can be swapped.
+    Same inputs and output as ask_bedrock(), so the two can be swapped. It takes
+    no temperature, because the Claude API client (anthropic 2.x) has no such setting.
 
     Args:
         client: An anthropic.Anthropic() client.
@@ -288,7 +290,7 @@ def ask_claude(client, model_id, system, prompt, max_tokens=5000):
         model=model_id,
         system=system,
         messages=[{"role": "user", "content": prompt}],
-        max_tokens=max_tokens
+        max_tokens=max_tokens,
     )
     if response.stop_reason == "max_tokens":
         print(f"warning: the reply reached max_tokens ({max_tokens}) and may be cut off")
@@ -297,7 +299,7 @@ def ask_claude(client, model_id, system, prompt, max_tokens=5000):
     return "".join(block.text for block in response.content if block.type == "text")
 
 
-def ask_model(client, provider, model_id, system, prompt, max_tokens=2000):
+def ask_model(client, provider, model_id, system, prompt, max_tokens=2000, temperature=0.2):
     """Send one message to the chosen provider and return its reply text.
 
     Args:
@@ -308,6 +310,7 @@ def ask_model(client, provider, model_id, system, prompt, max_tokens=2000):
         system: Instructions for the model.
         prompt: The user message.
         max_tokens: Longest reply allowed.
+        temperature: 0 to 1, used by Bedrock only; the Claude API has no such setting.
 
     Returns:
         The reply text.
@@ -316,7 +319,7 @@ def ask_model(client, provider, model_id, system, prompt, max_tokens=2000):
         ValueError: provider is not 'bedrock' or 'anthropic'.
     """
     if provider == "bedrock":
-        return ask_bedrock(client, model_id, system, prompt, max_tokens)
+        return ask_bedrock(client, model_id, system, prompt, max_tokens, temperature)
     if provider == "anthropic":
         return ask_claude(client, model_id, system, prompt, max_tokens)
     raise ValueError(f"provider must be 'bedrock' or 'anthropic', got {provider!r}")

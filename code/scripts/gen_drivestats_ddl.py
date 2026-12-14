@@ -42,7 +42,8 @@ def column_lines(rows):
         # Fall back to a plain label when the reference table had no name.
         label = r["name"] or f"SMART {r['smart_id']} (vendor-specific)"
         meaning = r["meaning"]
-        for kind, col in (("normalized", r["normalized_column"]), ("raw", r["raw_column"])):
+        for kind in ("normalized", "raw"):
+            col = f"smart_{r['smart_id']}_{kind}"  # e.g. 'smart_5_raw'
             comment = f"{label} ({kind}). {meaning}"
             lines.append(f"  {col:<22} DOUBLE  COMMENT '{sql_text(comment)}'")
     return lines

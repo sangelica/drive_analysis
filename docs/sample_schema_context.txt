@@ -1,0 +1,141 @@
+TABLE db_smart_logs.drivestats
+Backblaze Drive Stats: one row per drive per day.
+
+PARTITION COLUMNS (filter on these so Athena reads less data):
+year INT, e.g. 2025
+month INT, 1 to 12
+
+CORE COLUMNS:
+`date`                 DATE    COMMENT 'Snapshot day, one row per drive per day'
+serial_number          STRING  COMMENT 'Drive serial number'
+model                  STRING  COMMENT 'Drive model as reported by the drive'
+capacity_bytes         BIGINT  COMMENT 'Drive capacity in bytes'
+failure                INT     COMMENT '1 on the last day before the drive failed, else 0'
+
+SMART COLUMNS: each SMART attribute N below has two DOUBLE columns, smart_N_raw and smart_N_normalized. NULL means the drive does not report it.
+smart_1 (Read Error Rate): Hardware read errors from the disk surface. Raw format varies by vendor; can rise in normal operation without real errors.
+smart_2 (Throughput Performance): Overall throughput; a declining value suggests a drive problem.
+smart_3 (Spin-Up Time): Average time to spin from 0 RPM to full speed, in milliseconds.
+smart_4 (Start/Stop Count): Spindle start/stop cycles, including power-ups and wake from sleep.
+smart_5 (Reallocated Sectors Count): Bad sectors found and remapped to spare sectors. Any reallocation makes near-term failure significantly more likely.
+smart_7 (Seek Error Rate): Head seek errors; can indicate mechanical positioning problems. Raw format varies by vendor.
+smart_8 (Seek Time Performance): Average seek performance; a decline suggests mechanical problems.
+smart_9 (Power-On Hours): Total powered-on time. Vendors may count in hours, minutes or seconds.
+smart_10 (Spin Retry Count): Retried spin-up attempts after a failed first try; increases indicate mechanical problems.
+smart_11 (Calibration Retry Count): Recalibration retries after a failed first attempt; increases indicate mechanical problems.
+smart_12 (Power Cycle Count): Full power on/off cycles.
+smart_13 (Soft Read Error Rate): Uncorrected read errors reported to the operating system.
+smart_22 (Current Helium Level): HGST helium drives (e.g. He8): internal helium level; trips when out of spec.
+smart_23 (Helium Condition Lower): Toshiba MG07 and later only: internal helium level; pre-fail attribute that trips when out of spec.
+smart_24 (Helium Condition Upper): No description in the reference table (Toshiba helium drives).
+smart_170 (Available Reserved Space): SSD: available reserved space (see attribute 232).
+smart_171 (SSD Program Fail Count): SSD (Kingston): flash program failures since deployment; same as 181.
+smart_172 (SSD Erase Fail Count): SSD (Kingston): flash erase failures since deployment; same as 182.
+smart_173 (SSD Wear Leveling Count): SSD: maximum erase count on any block.
+smart_174 (Unexpected Power Loss Count): SSD: unclean shutdowns over the drive's life.
+smart_175 (Power Loss Protection Failure): SSD: power-loss capacitor test result and test count.
+smart_176 (Erase Fail Count): SSD: flash erase command failures.
+smart_177 (Wear Range Delta): SSD: difference between most- and least-worn flash blocks; shows wear-leveling quality.
+smart_178 (Used Reserved Block Count): SSD (at least Samsung): reserved blocks used; pre-fail attribute.
+smart_179 (Used Reserved Block Count Total): SSD (at least Samsung): total reserved blocks used; pre-fail attribute.
+smart_180 (Unused Reserved Block Count Total): SSD (at least HP): reserved blocks left; at 0 the drive may become read-only.
+smart_181 (Program Fail Count Total / Non-4K Aligned Access Count): SSD: total flash program failures. HDD: accesses not 4 KiB aligned.
+smart_182 (Erase Fail Count): SSD (at least Samsung): erase failures; pre-fail attribute.
+smart_183 (SATA Downshift Error Count / Runtime Bad Block): Vendor-specific (WD, Samsung, Seagate): link-speed downshifts or uncorrectable blocks; indicates ageing rather than imminent failure.
+smart_184 (End-to-End Error / IOEDC): Parity errors in the data path through the drive's cache RAM.
+smart_187 (Reported Uncorrectable Errors): Errors that hardware ECC could not recover.
+smart_188 (Command Timeout): Operations aborted because the drive timed out; should normally be zero.
+smart_189 (High Fly Writes): Writes stopped because the head flew outside its safe height; data rewritten or reallocated. Most modern Seagate and some WD drives.
+smart_190 (Airflow Temperature): Usually 100 minus temperature in Celsius (higher = cooler); some older drives report raw temperature.
+smart_191 (G-Sense Error Rate): Errors caused by external shock or vibration.
+smart_192 (Power-off Retract Count / Unsafe Shutdown Count): Power-off or emergency head-retract cycles.
+smart_193 (Load Cycle Count): Head load/unload cycles; some drives use 225 instead.
+smart_194 (Temperature): Drive temperature; the lowest byte of the raw value is degrees Celsius.
+smart_195 (Hardware ECC Recovered): Vendor-specific; raw format varies and can rise in normal operation.
+smart_196 (Reallocation Event Count): Remap attempts to spare areas, successful or not.
+smart_197 (Current Pending Sector Count): Unstable sectors waiting to be remapped after unrecoverable read errors.
+smart_198 (Offline Uncorrectable Sector Count): Uncorrectable read/write errors on a sector; a rise indicates surface defects or mechanical problems.
+smart_199 (UltraDMA CRC Error Count): Data-transfer errors on the interface/cable, detected by CRC.
+smart_200 (Multi-Zone Error Rate / Write Error Rate): Errors when writing a sector; higher means worse mechanical condition.
+smart_201 (Soft Read Error Rate / TA Counter Detected): Uncorrectable software read errors.
+smart_202 (Data Address Mark Errors / TA Counter Increased): Data Address Mark errors; may be vendor-specific.
+smart_206 (Flying Height): Head height above the platter; too low risks a crash, too high risks read/write errors.
+smart_210 (Vibration During Write): Vibration during writes (originally Maxtor).
+smart_211 (Vibration During Write): Vibration encountered during write operations.
+smart_212 (Shock During Write): Shock encountered during write operations.
+smart_220 (Disk Shift): Distance the platters have shifted relative to the spindle, e.g. from shock or temperature; unit unknown.
+smart_222 (Loaded Hours): Time with the heads loaded.
+smart_223 (Load/Unload Retry Count): Head position-change retries.
+smart_224 (Load Friction): Friction in mechanical parts during operation.
+smart_225 (Load/Unload Cycle Count): Total load cycles; some drives use 193 instead.
+smart_226 (Load-In Time): Total time the heads were loaded, excluding time parked.
+smart_230 (GMR Head Amplitude (HDD) / Drive Life Protection Status (SSD)): HDD: head thrashing amplitude. SSD: whether usage outpaces the expected life curve.
+smart_231 (Life Left (SSD) / Temperature): SSD remaining life: 100 new, 10 replace, 0 may be read-only. Some pre-2010 drives: temperature.
+smart_232 (Endurance Remaining / Available Reserved Space): SSD: percent of rated erase cycles remaining (Intel: available reserved space).
+smart_233 (Media Wearout Indicator (SSD) / Power-On Hours): Intel SSD: falls from 100 to 1 as erase cycles rise. Some pre-2010 drives: power-on hours.
+smart_234 (Average and Maximum Erase Count): SSD: packed fields with the average and maximum erase count.
+smart_235 (Good Block Count and System (Free) Block Count): SSD: packed fields with good and free block counts.
+smart_240 (Head Flying Hours): Time spent positioning the heads (some Fujitsu drives: transfer error rate).
+smart_241 (Total LBAs Written): Total logical blocks written.
+smart_242 (Total LBAs Read): Total logical blocks read; 48-bit counter.
+smart_244 (Total LBAs Read Expanded): Upper bytes of the total LBAs read counter (lower bytes in 242).
+smart_245 (Remaining Rated Write Endurance): SSD (Dell-certified): remaining write endurance.
+smart_246 (Cumulative Host Sectors Written): SSD (Micron): LBAs written by host requests.
+smart_247 (Host Program Page Count): SSD (Micron): NAND pages written by host requests.
+smart_248 (Background Program Page Count): SSD (Micron): NAND pages written by background work such as garbage collection.
+smart_250 (Read Error Retry Rate): Errors while reading from the disk.
+smart_251 (Minimum Spares Remaining): Remaining spare blocks as a percentage of total spares.
+smart_252 (Newly Added Bad Flash Block): Bad flash blocks detected since manufacturing.
+smart_254 (Free Fall Protection): Free-fall events detected.
+Vendor-specific attributes with no known meaning: smart_15, smart_16, smart_17, smart_18, smart_27, smart_71, smart_82, smart_90, smart_160, smart_161, smart_163, smart_164, smart_165, smart_166, smart_167, smart_168, smart_169, smart_218, smart_255. Use them only when the question names them.
+
+DEFINITIONS:
+- drive_days: One drive running for one day; one row in the table.
+- failures: Drives that failed. failure = 1 only on a drive's last day, so this is also the number of failed drives.
+- afr_pct: Annualised failure rate in percent: failures / (drive_days / 365) x 100, i.e. failures per 100 drive-years.
+- pct_smart_N_raw_nonzero: Share of drive-days, in percent, on which SMART attribute N had a raw value above 0.
+
+EXAMPLE QUERIES (for 2025Q1):
+-- totals
+SELECT COUNT(*)                                                       AS drive_days,
+       COUNT(DISTINCT "date")                                         AS days,
+       CAST(ROUND(COUNT(*) * 1.0 / COUNT(DISTINCT "date")) AS BIGINT) AS avg_drives_per_day,
+       SUM(failure)                                                   AS failures,
+       ROUND(SUM(failure) * 365.0 * 100 / COUNT(*), 2)                AS afr_pct
+FROM   db_smart_logs.drivestats
+WHERE  year = 2025 AND month BETWEEN 1 AND 3;
+
+-- by_model
+SELECT model,
+       COUNT(*)                                         AS drive_days,
+       SUM(failure)                                     AS failures,
+       ROUND(SUM(failure) * 365.0 * 100 / COUNT(*), 2)  AS afr_pct
+FROM   db_smart_logs.drivestats
+WHERE  year = 2025 AND month BETWEEN 1 AND 3
+GROUP  BY model
+HAVING COUNT(*) >= 50000
+ORDER  BY afr_pct DESC, failures DESC
+LIMIT  20;
+
+-- by_month
+SELECT month,
+       COUNT(*)                                         AS drive_days,
+       SUM(failure)                                     AS failures,
+       ROUND(SUM(failure) * 365.0 * 100 / COUNT(*), 2)  AS afr_pct
+FROM   db_smart_logs.drivestats
+WHERE  year = 2025 AND month BETWEEN 1 AND 3
+GROUP  BY month
+ORDER  BY month;
+
+-- smart_signals
+SELECT CASE WHEN failure = 1 THEN 'failure day' ELSE 'other days' END              AS drive_day_type,
+       COUNT(*)                                                                    AS drive_days,
+       ROUND(100.0 * COUNT_IF(smart_5_raw > 0)   / COUNT(smart_5_raw), 2)          AS pct_smart_5_raw_nonzero,
+       ROUND(100.0 * COUNT_IF(smart_187_raw > 0) / COUNT(smart_187_raw), 2)        AS pct_smart_187_raw_nonzero,
+       ROUND(100.0 * COUNT_IF(smart_188_raw > 0) / COUNT(smart_188_raw), 2)        AS pct_smart_188_raw_nonzero,
+       ROUND(100.0 * COUNT_IF(smart_197_raw > 0) / COUNT(smart_197_raw), 2)        AS pct_smart_197_raw_nonzero,
+       ROUND(100.0 * COUNT_IF(smart_198_raw > 0) / COUNT(smart_198_raw), 2)        AS pct_smart_198_raw_nonzero
+FROM   db_smart_logs.drivestats
+WHERE  year = 2025 AND month BETWEEN 1 AND 3
+GROUP  BY 1
+ORDER  BY 1;

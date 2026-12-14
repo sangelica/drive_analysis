@@ -1,5 +1,6 @@
 # Secrets and local settings
 .env
+claude_key.txt
 
 # Python virtual environment and caches
 .venv/
@@ -14,6 +15,11 @@ data/zip/
 data/parquet/year=*/
 # Full-size daily CSVs at the data/ root: ~120 MB each, over GitHub's 100 MB limit
 data/*.csv
+# Local day CSVs; only the 2013-12-30 sample is kept in the repo
+data/csv/*.csv
+!data/csv/2013-12-30.csv
+# Manual-check run logs: they contain local file paths
+code/tests/output/
 
 # Claude Code local settings
 .claude/

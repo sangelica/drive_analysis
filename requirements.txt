@@ -64,6 +64,7 @@ rpds-py==2026.9.1
 s3fs==2026.9.0
 s3transfer==0.19.3
 six==1.17.0
+sqlglot==30.40.0
 stack-data==0.6.3
 starlette==1.10.0
 streamlit==1.68.0
