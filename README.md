@@ -1,8 +1,11 @@
-# Drive Reliability Data Lake
+# Drive Reliability Data Lake on AWS with AI Analysis by Claude
 
 A serverless data lake on AWS that turns Backblaze's public drive telemetry
 (daily SMART snapshots of HDDs and SSDs, one row per drive per day) into queryable
-tables, then measures how storage format and partitioning affect query cost and speed.
+tables, and uses Claude, Anthropic's large language model (LLM), to explain the data in
+plain English. Each quarter, Athena computes the reliability figures, and Claude writes a
+reliability report that uses only those figures. The project also measures how storage
+format and partitioning affect query cost and speed.
 
 **SMART** (Self-Monitoring, Analysis and Reporting Technology) is a monitoring system
 built into hard drives and SSDs. Each drive keeps counters for its own health, such as
@@ -15,8 +18,16 @@ they fail and lose data. In this dataset each SMART attribute is a pair of colum
 
 Backblaze publishes daily health data for 300,000+ drives. This project builds the
 pipeline a data team would use to answer questions such as *which drive models fail
-most often?*, starting with the smallest version that works end to end, then adding
-automation, security and infrastructure as code in later phases.
+most often?*, and uses an LLM to turn the answers into plain-English reports. It starts
+with the smallest version that works end to end, then adds automation, security and
+infrastructure as code in later phases.
+
+## How AI is used
+
+| Use | What the AI does | What keeps it reliable | Status |
+| --- | --- | --- | --- |
+| Quarterly report | From the figures that Athena computes, Claude writes a reliability report for the quarter. | The prompt allows only numbers from the figures, and the figures are saved next to the report so that every number can be checked. | Done |
+| Questions in plain English | From a question that the user types, Claude writes an Athena SQL query, and after Athena runs it, Claude answers from the result rows. | The SQL must pass three guards before it runs: a SQL validator, a 1 GB scan cap per query and an IAM role that can only read the drive data. | Phase 3, in progress |
 
 ## Output: quarterly drive reliability report
 
@@ -59,6 +70,7 @@ How it works and how to run it are in
 
 ## Contents
 
+- [How AI is used](#how-ai-is-used)
 - [Output: quarterly drive reliability report](#output-quarterly-drive-reliability-report)
 - [Architecture](#architecture)
   - [Ingest pipeline: from Backblaze to Athena](#ingest-pipeline-from-backblaze-to-athena)
