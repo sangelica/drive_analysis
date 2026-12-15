@@ -1,6 +1,6 @@
 # Phase 3 plan v2: text-to-SQL and SQL-to-text over Athena (adapter design)
 
-> Copied from the Claude Doc https://claude.ai/artifact/7GGJy7Zk8wvb2rD3xce4to on 2026-12-15 (doc revision 54). The doc is the source of truth.
+> Copied from the Claude Doc https://claude.ai/artifact/7GGJy7Zk8wvb2rD3xce4to on 2026-12-15 (doc revision 60). The doc is the source of truth.
 
 Dec 14, 2026 · @Angel
 
@@ -106,7 +106,7 @@ One JSON file per run under `asks/drivestats/`. The answer and result rows are n
 | `asked_at_utc` | UTC time of the run, used to add up cost by month. |
 | `user_question` | The question exactly as typed. |
 | `sql_query` | The SQL query that the SQL Writer returned. |
-| `status` | An `AskStatus` value: `ok`, `no_sql` (data cannot answer the question), `rejected` (by G1) or `stopped` (by G2). Rejected questions are kept as evaluation test cases. |
+| `status` | An `AskStatus` value: `ok`, `no_sql` (data cannot answer the question), `rejected` (by G1), `stopped` (by G2) or `failed` (Athena failed the query for another reason). Rejected questions are kept as evaluation test cases. |
 | `failure_reason` | The explanation when `status` is not `ok`; None otherwise. |
 | `bytes_scanned` | Bytes Athena scanned. |
 | `cost_usd` | Cost at the Athena price set when the query ran, so it does not change if the price setting changes later. |
@@ -188,6 +188,11 @@ sequenceDiagram
                 Rep-->>Ad: RuntimeError
                 Ad-->>Ask: AthenaQueryStoppedError
                 Ask-->>Page: ask_result, status STOPPED
+            else failed for another reason
+                AWS-->>Rep: query FAILED
+                Rep-->>Ad: RuntimeError
+                Ad-->>Ask: RuntimeError
+                Ask-->>Page: ask_result, status FAILED
             else succeeded
                 AWS-->>Rep: rows, bytes scanned
                 Rep-->>Ad: (rows, bytes_scanned)
@@ -259,6 +264,7 @@ classDiagram
         NO_SQL
         REJECTED
         STOPPED
+        FAILED
     }
     class LlmProvider {
         <<enumeration>>
@@ -322,6 +328,7 @@ Both are `str` enums, so their values are written to the Query History record as
 | `NO_SQL` = `no_sql` | The data cannot answer the question, so no query was written. |
 | `REJECTED` = `rejected` | The G1 SQL Validator rejected the query. |
 | `STOPPED` = `stopped` | Athena stopped the query, for example at the G2 Scan Cap. |
+| `FAILED` = `failed` | Athena failed the query for another reason, such as a misspelt column. New in build step 4. |
 
 | Enum | `LlmProvider` |
 | --- | --- |
@@ -344,7 +351,7 @@ Read only by `ask_factory.py`.
 
 | Name | Used by | Description |
 | --- | --- | --- |
-| `ASK_AWS_PROFILE` | `build_ask_dependencies` | AWS profile that acts as the app's role, `drivestats-query`. When it is empty, the app uses the default AWS credentials and the G3 Access Policy no longer applies. New. |
+| `ASK_AWS_PROFILE` | `build_ask_dependencies` | AWS profile that acts as the app's role, `drivestats-query`. When it is empty, the question page refuses to start, so LLM-written SQL never runs without the G3 Access Policy. New. |
 | `ASK_WORKGROUP` | `AthenaQueryRunner` | Athena workgroup, `drivestats_query_workgroup`. New. |
 | `ATHENA_PRICE_PER_TB` | `AthenaQueryRunner` | Athena price in US dollars per terabyte. New. |
 | `ASK_MAX_ROWS` | `validate_sql_query`, `generate_answer_from_rows` | LIMIT added by G1 and the most rows sent to the LLM; default 50. New. |
@@ -639,7 +646,7 @@ The G3 Access Policy allows exactly these calls and no others.
 | How many result rows should be sent to the LLM? | Answer Writer | At most 50 rows are sent to the LLM. The Results View still shows the full result table to the user. |
 | Should past questions be stored? | Query History | Each run is saved to S3, so that costs can be tracked and past questions can be used for evaluation. |
 
-Open question for build step 4: the test in build step 3 showed that the G2 Scan Cap ends a query with the state `CANCELLED` and the reason `Bytes scanned limit was exceeded`. `AthenaQueryRunner` should raise `AthenaQueryStoppedError` only when the RuntimeError holds that reason, because a user pressing stop also gives `CANCELLED`. Other Athena errors, such as a misspelt column, then need their own status. The recommendation is a new `AskStatus` member, `failed`, so every run still ends with a Query History record.
+Decision for build step 4: the test in build step 3 showed that the G2 Scan Cap ends a query with the state `CANCELLED` and the reason `Bytes scanned limit was exceeded`. `AthenaQueryRunner` raises `AthenaQueryStoppedError` only when the RuntimeError holds that reason, because a user pressing stop also gives `CANCELLED`. Any other Athena failure, such as a misspelt column, reaches `answer_user_question` as a RuntimeError, which ends the run with the new `AskStatus` member `failed` and Athena's reason in `failure_reason`. Every run therefore still ends with a Query History record.
 
 ## Build steps
 
@@ -660,8 +667,8 @@ The review at the end of build step 4 checks the points below, in addition to it
 | --- | --- | --- |
 | G1 SQL Validator | Every hardening item in the local security notes is fixed and has a test that must be rejected. | The details of the weaknesses are kept out of the repository. |
 | Query Runner | `AthenaQueryRunner` passes `db_smart_logs` as the database, so `run_athena` sends `QueryExecutionContext` with the catalog `AwsDataCatalog`. | Every query then runs against the `db_smart_logs` database. |
-| Query Runner | Only a `CANCELLED` query with the reason `Bytes scanned limit was exceeded` becomes `AskStatus.STOPPED`, and the open question about other Athena errors is decided. | A user pressing stop also gives `CANCELLED`, and errors such as a misspelt column are not stops. |
-| G3 Access Policy | The review decides what the question page does when `ASK_AWS_PROFILE` is empty. The recommendation is that the page refuses to start. | The question page should always run as the app's role. |
+| Query Runner | Only a `CANCELLED` query with the reason `Bytes scanned limit was exceeded` becomes `AskStatus.STOPPED`, and any other Athena failure becomes `AskStatus.FAILED` with Athena's reason. | A user pressing stop also gives `CANCELLED`, and errors such as a misspelt column are not stops. |
+| G3 Access Policy | Decided: `build_ask_dependencies` refuses to start the question page when `ASK_AWS_PROFILE` is empty. It is built in build step 5, and its test is in that step's row of the test plan. | The question page should always run as the app's role. |
 | SQL Writer | The three command-line questions are read for `LIMIT 1` hiding tied answers and for the 50,000 drive-day threshold from the example queries copied into questions about a full year. | These queries pass G1 but can give a wrong or incomplete answer. |
 | Answer Writer | Every number in each answer is checked against the result rows. | The Answer Writer must use only numbers from the rows. |
 | Cost | The bytes scanned and the cost of the three command-line questions are recorded. | This confirms that a question about one quarter stays far below the 1 GB G2 Scan Cap. |
@@ -676,8 +683,8 @@ Each build step is reviewed against its row below before the next step starts. A
 | 1. Types, Schema Context, LLM clients and SQL Writer | `AskStatus` and `LlmProvider` values equal the plain strings `ok`, `no_sql`, `rejected`, `stopped`, `bedrock` and `anthropic`. `build_schema_context`, run on the real SQL files, contains `year`, `month`, a SMART column name and the AFR definition, and contains no `LOCATION` line and no `s3://` path. `extract_tagged_text` returns the trimmed text inside a tag and returns None when the tag is missing. With a fake LLM client that returns a canned reply, `generate_sql_from_question` returns the SQL query and the assumption, and for a "cannot answer" reply it returns no query and the reason. With a dummy client, `BedrockLlmClient` and `AnthropicLlmClient` pass their provider and model ID to `ask_model`. | The SQL Writer runs on 10 sample questions with the real LLM, and a reviewer reads each generated query without running it. | All automated tests pass. Each of the 10 queries reads only `drivestats`, filters on `year`, and uses the project's AFR formula where the question asks about AFR. |
 | 2. G1 SQL Validator | `validate_sql_query` accepts a single `SELECT` and a `WITH` query that read `drivestats` and filter on `year`. It adds a LIMIT of `max_result_rows` when the query has none. It rejects DROP, INSERT, several statements, another table, a join or subquery on another table, a query without a `year` filter, `SELECT *`, and a statement hidden in a SQL comment. Every rejection returns None as the query and a non-empty `rejection_reason`. | None, because the validator calls no service. | Every accepted and every rejected case behaves as listed. |
 | 3. G2 Scan Cap and G3 Access Policy | None of the default tests, because this step creates AWS resources and no code. `test_aws_setup.py` holds the manual checks as tests that run only with `RUN_AWS_TESTS=1`. | The `drivestats-query` profile acts as `drivestats_query_role`. The workgroup settings show a 1 GB scan cap, "override client-side settings" turned on and results under `athena_results/drivestats_query/`. Using the role, a small query on `drivestats` in `drivestats_query_workgroup` succeeds. A query in another workgroup, a query on another table (`smart_log`), a `CREATE TABLE` statement and an S3 write outside the allowed folders are all denied. A temporary workgroup with a 10 MB cap, the smallest Athena allows, shows the exact state and reason of a stopped query, which `AthenaQueryRunner` needs. | Each allowed call succeeds and each other call is denied. The stopped-query state `CANCELLED` and reason `Bytes scanned limit was exceeded` are recorded for build step 4. |
-| 4. Query Runner and Answer Writer | With a dummy Athena client, `run_athena` with `with_bytes=True` returns the rows and the bytes scanned, and with the default it returns only the rows, as before. With `database` set, `run_athena` sends `QueryExecutionContext` with the catalog `AwsDataCatalog` and that database, and without it sends no `QueryExecutionContext`. `AthenaQueryRunner` passes `db_smart_logs` as the database, charges `MIN_BILLED_BYTES` for a smaller scan, calculates the cost of a larger scan from `price_usd_per_tb`, and turns a RuntimeError into `AthenaQueryStoppedError`. `validate_sql_query` rejects every case in the local security notes and still accepts the valid queries from build step 2. `generate_answer_from_rows` sends at most `max_result_rows` rows, and its system prompt contains the rule to use only numbers from the rows. With fakes, `answer_user_question` covers the four paths `no_sql`, `rejected`, `stopped` and `ok`. On the first three paths the later keys hold None and the query runner or the second LLM call is not made. | The quarterly report runs for 2025Q1, and its facts match the saved facts in `reports/drivestats/2025Q1_facts.json`. Three sample questions run end to end from the command line. | All automated tests pass, the 2025Q1 report facts are unchanged, and the three questions return an answer, a query, rows and a cost. The G1 SQL Validator rejects every case in the local security notes. |
-| 5. Wiring, Question Input, Results View and Query History | With a dummy S3 client, `save_query_record` writes exactly the nine record fields, with `status` and `llm_provider` as plain text, and writes no `answer_text` or `result_rows`. `_build_record_key` turns 2026-12-11 14:03:22 UTC into `asks/drivestats/2026-12-11T14-03-22Z.json`. With test settings, `build_ask_dependencies` returns `BedrockLlmClient` for `bedrock` and `AnthropicLlmClient` for `anthropic`. | On the Streamlit page, one answerable question and one question about drive prices are asked. The Results View is checked, and the two Query History records are opened in S3. | All automated tests pass. The page shows the answer first, then the SQL query, the table and the cost, or the reason when no query ran. Both records are in S3 with the statuses `ok` and `no_sql`. |
+| 4. Query Runner and Answer Writer | With a dummy Athena client, `run_athena` with `with_bytes=True` returns the rows and the bytes scanned, and with the default it returns only the rows, as before. With `database` set, `run_athena` sends `QueryExecutionContext` with the catalog `AwsDataCatalog` and that database, and without it sends no `QueryExecutionContext`. `AthenaQueryRunner` passes `db_smart_logs` as the database, charges `MIN_BILLED_BYTES` for a smaller scan, and calculates the cost of a larger scan from `price_usd_per_tb`. It raises `AthenaQueryStoppedError` only for the reason `Bytes scanned limit was exceeded` and passes any other RuntimeError on. `AskStatus.FAILED` equals the plain string `failed`. `validate_sql_query` rejects every case in the local security notes and still accepts the valid queries from build step 2. `generate_answer_from_rows` sends at most `max_result_rows` rows, and its system prompt contains the rule to use only numbers from the rows. With fakes, `answer_user_question` covers the five paths `no_sql`, `rejected`, `stopped`, `failed` and `ok`. On every path except `ok` the later keys hold None and the query runner or the second LLM call is not made where it is not needed. | The quarterly report runs for 2025Q1, and its facts match the saved facts in `reports/drivestats/2025Q1_facts.json`. Three sample questions run end to end from the command line. | All automated tests pass, the 2025Q1 report facts are unchanged, and the three questions return an answer, a query, rows and a cost. The G1 SQL Validator rejects every case in the local security notes. |
+| 5. Wiring, Question Input, Results View and Query History | With a dummy S3 client, `save_query_record` writes exactly the nine record fields, with `status` and `llm_provider` as plain text, and writes no `answer_text` or `result_rows`. `_build_record_key` turns 2026-12-11 14:03:22 UTC into `asks/drivestats/2026-12-11T14-03-22Z.json`. With test settings, `build_ask_dependencies` returns `BedrockLlmClient` for `bedrock` and `AnthropicLlmClient` for `anthropic`. With `ASK_AWS_PROFILE` empty, `build_ask_dependencies` raises an error and creates no clients. | On the Streamlit page, one answerable question and one question about drive prices are asked. The Results View is checked, and the two Query History records are opened in S3. | All automated tests pass. The page shows the answer first, then the SQL query, the table and the cost, or the reason when no query ran. Both records are in S3 with the statuses `ok` and `no_sql`. |
 | 6. Evaluation and documentation | None, because the evaluation is itself the test of the whole feature. | Each of the 15 to 20 test questions runs once, and its answer is compared with the known correct answer. | Every question has a recorded result, bytes scanned and cost. Every wrong answer is traced to the SQL Writer, the Answer Writer or the question itself. The README section describes the feature with a real example from the run. |
 
 ## Risks

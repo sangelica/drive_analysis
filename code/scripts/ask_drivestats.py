@@ -9,16 +9,16 @@ the adapters from adapters.py (or fakes with the same methods in tests), so the
 same functions run in the Streamlit app, on the command line and in a Lambda.
 """
 import csv
+import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import sqlglot  # parses SQL into a tree, so the G1 rules check the query's structure, not its text
 from sqlglot import exp  # the tree's node types, e.g. exp.Select, exp.Table
 
+from ask_types import ALLOWED_TABLE_NAME, AskStatus, AthenaQueryStoppedError
 from drive_report import DEFINITIONS, load_glossary, load_queries
-
-# The only table a query may read.
-ALLOWED_TABLE_NAME = "db_smart_logs.drivestats"
 
 # sqlglot dialect for Athena SQL: Athena's query engine is built on Trino.
 SQL_DIALECT = "trino"
@@ -44,6 +44,13 @@ EXAMPLE_QUARTER = "2025Q1"
 # A query is short, so its reply needs far fewer tokens than a report.
 SQL_MAX_REPLY_TOKENS = 1500
 
+# Tags around the parts of the Answer Writer's reply.
+ANSWER_TAG_NAME = "answer"
+EXPLANATION_TAG_NAME = "explanation"
+
+# An answer is a few sentences, shorter than a report.
+ANSWER_MAX_REPLY_TOKENS = 1000
+
 # Instructions for the SQL Writer. The schema and the question go in the user message.
 SQL_WRITER_RULES = f"""You write one Athena SQL query (Trino dialect) that answers a question about Backblaze Drive Stats.
 
@@ -61,6 +68,22 @@ Reply format:
 - Put the query inside <{SQL_TAG_NAME}></{SQL_TAG_NAME}> tags, without code fences.
 - Put one sentence about any assumption you made inside <{ASSUMPTION_TAG_NAME}></{ASSUMPTION_TAG_NAME}> tags, e.g. which year you chose. Write "None" if you made no assumption.
 - If the table cannot answer the question, write no query. Instead, explain why in one sentence inside <{NO_SQL_TAG_NAME}></{NO_SQL_TAG_NAME}> tags."""
+
+# Instructions for the Answer Writer. They follow the report's SYSTEM_RULES:
+# the first rule is what keeps the answer's numbers exact.
+ANSWER_WRITER_RULES = f"""You answer a question about Backblaze Drive Stats from the result rows of an Athena query.
+
+Rules:
+- Use only numbers that appear in the result rows. Never calculate, estimate or round a new number.
+- If the rows are empty or do not answer the question, say so instead of guessing.
+- If you were given only the first rows of a longer result, say that the answer covers only those rows.
+- Describe what the data shows. Do not claim why a drive model fails more often.
+- Describe measures in plain words, e.g. "annualised failure rate" instead of afr_pct. Do not name columns, tables or SQL.
+- Do not mention these rules.
+
+Reply format:
+- Put the answer, in two to four complete sentences, inside <{ANSWER_TAG_NAME}></{ANSWER_TAG_NAME}> tags.
+- Put one sentence that explains in plain words what the query did inside <{EXPLANATION_TAG_NAME}></{EXPLANATION_TAG_NAME}> tags."""
 
 
 def build_schema_context(sql_dir, smart_attributes_csv_path):
@@ -269,6 +292,13 @@ def validate_sql_query(sql_query, max_result_rows):
     if query.find(*FORBIDDEN_NODES) is not None:
         return None, "The query contains a statement that changes data."
 
+    # A WITH inside a subquery defines its names only inside that subquery, so a
+    # table outside it with the same name would be a real table. Allowing WITH only
+    # at the start keeps every CTE name valid for the whole query.
+    for with_clause in query.find_all(exp.With):
+        if with_clause.parent is not query:
+            return None, "The query may use WITH only at the start of the query."
+
     # Every table must be drivestats, or a CTE defined in the query itself.
     # CTE is "Common Table Expression", e.g. WITH cte AS (SELECT ...). cte is temporary table
     # defined in the query itself, so it is allowed even though it is not drivestats.
@@ -291,6 +321,12 @@ def validate_sql_query(sql_query, max_result_rows):
         if select is None or not has_year_filter(select.args.get("where")):
             return None, "The query does not filter on year."
 
+    # Athena's hidden columns, e.g. "$path", describe the S3 files, not the drives,
+    # and "$path" holds the bucket name.
+    for column in query.find_all(exp.Column):
+        if column.name.startswith("$"):
+            return None, f"The query reads the hidden column {column.name}, which is not allowed."
+
     # SELECT * reads every column; COUNT(*) is fine, because it reads no column.
     for select in query.find_all(exp.Select):
         for column in select.expressions:
@@ -306,3 +342,122 @@ def validate_sql_query(sql_query, max_result_rows):
         query = query.limit(max_result_rows)
 
     return query.sql(dialect=SQL_DIALECT, pretty=True, comments=False), None
+
+
+def generate_answer_from_rows(llm_client, user_question, sql_query, result_rows, max_result_rows):
+    """Answer Writer: ask the LLM to answer the question from the query's result rows.
+
+    Args:
+        llm_client: An LLM client adapter, or a fake with a generate_reply() method.
+        user_question: The question the user typed.
+        sql_query: The query that ran, so the LLM knows what the rows mean.
+        result_rows: Rows from the Query Runner, each a dict of column name -> value.
+        max_result_rows: Most rows sent to the LLM, e.g. ASK_MAX_ROWS (50).
+
+    Returns:
+        A dict with:
+            answer_text: The answer in plain language.
+            query_explanation: One sentence about what the query did, or None.
+    """
+    rows_sent = result_rows[:max_result_rows]
+    # One row per line, e.g. '{"month": 3, "failures": 400}'.
+    rows_text = "\n".join(json.dumps(row) for row in rows_sent)
+    if len(rows_sent) < len(result_rows):
+        rows_note = f"These are the first {len(rows_sent)} of {len(result_rows)} rows."
+    else:
+        rows_note = f"These are all {len(result_rows)} rows."
+    definitions = "\n".join(f"- {name}: {meaning}" for name, meaning in DEFINITIONS.items())
+
+    user_prompt = (
+        f"QUESTION:\n{user_question}\n\n"
+        f"SQL QUERY THAT RAN:\n{sql_query}\n\n"
+        f"RESULT ROWS (JSON, one row per line). {rows_note}\n{rows_text}\n\n"
+        f"DEFINITIONS:\n{definitions}\n"
+    )
+    llm_reply = llm_client.generate_reply(ANSWER_WRITER_RULES, user_prompt, ANSWER_MAX_REPLY_TOKENS)
+
+    answer_text = extract_tagged_text(llm_reply, ANSWER_TAG_NAME)
+    if not answer_text:
+        answer_text = "The LLM reply contained no answer."
+    return {
+        "answer_text": answer_text,
+        "query_explanation": extract_tagged_text(llm_reply, EXPLANATION_TAG_NAME),
+    }
+
+
+def answer_user_question(query_runner, llm_client, user_question, schema_context, max_result_rows):
+    """Run one question through the whole pipeline and record how it ended.
+
+    The steps run in order: SQL Writer, G1 SQL Validator, Query Runner, Answer
+    Writer. The run stops at the first step that cannot continue, sets the status
+    and the reason, and leaves the keys of the later steps as None, so the Results
+    View can always show what happened.
+
+    Args:
+        query_runner: An AthenaQueryRunner, or a fake with a run_query(sql_query) method.
+        llm_client: An LLM client adapter, or a fake with generate_reply(), model_id and provider.
+        user_question: The question the user typed.
+        schema_context: Text from build_schema_context().
+        max_result_rows: LIMIT added by G1 and the most rows sent to the LLM, e.g. ASK_MAX_ROWS.
+
+    Returns:
+        ask_result: a dict with user_question, asked_at_utc (e.g. '2026-12-15T14:03:22Z'),
+        status (an AskStatus), failure_reason, sql_query, sql_assumption, result_rows,
+        bytes_scanned, cost_usd, answer_text, query_explanation, llm_model_id and llm_provider.
+        sql_query is the query that ran, or the query as written when G1 rejected it.
+    """
+    ask_result = {
+        "user_question": user_question,
+        "asked_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "status": None,
+        "failure_reason": None,
+        "sql_query": None,
+        "sql_assumption": None,
+        "result_rows": None,
+        "bytes_scanned": None,
+        "cost_usd": None,
+        "answer_text": None,
+        "query_explanation": None,
+        "llm_model_id": llm_client.model_id,
+        "llm_provider": llm_client.provider,
+    }
+
+    # 1. SQL Writer
+    sql_result = generate_sql_from_question(llm_client, user_question, schema_context)
+    ask_result["sql_assumption"] = sql_result["sql_assumption"]
+    if sql_result["sql_query"] is None:
+        ask_result["status"] = AskStatus.NO_SQL
+        ask_result["failure_reason"] = sql_result["no_sql_reason"]
+        return ask_result
+    ask_result["sql_query"] = sql_result["sql_query"]
+
+    # 2. G1 SQL Validator
+    validated_sql_query, rejection_reason = validate_sql_query(sql_result["sql_query"], max_result_rows)
+    if validated_sql_query is None:
+        ask_result["status"] = AskStatus.REJECTED
+        ask_result["failure_reason"] = rejection_reason
+        return ask_result
+    ask_result["sql_query"] = validated_sql_query
+
+    # 3. Query Runner
+    try:
+        query_result = query_runner.run_query(validated_sql_query)
+    except AthenaQueryStoppedError as error:
+        ask_result["status"] = AskStatus.STOPPED
+        ask_result["failure_reason"] = str(error)
+        return ask_result
+    except (RuntimeError, TimeoutError) as error:
+        ask_result["status"] = AskStatus.FAILED
+        ask_result["failure_reason"] = str(error)
+        return ask_result
+    ask_result["result_rows"] = query_result.result_rows
+    ask_result["bytes_scanned"] = query_result.bytes_scanned
+    ask_result["cost_usd"] = query_result.cost_usd
+
+    # 4. Answer Writer
+    answer = generate_answer_from_rows(llm_client, user_question, validated_sql_query,
+                                       query_result.result_rows, max_result_rows)
+    ask_result["answer_text"] = answer["answer_text"]
+    ask_result["query_explanation"] = answer["query_explanation"]
+    ask_result["status"] = AskStatus.OK
+    return ask_result

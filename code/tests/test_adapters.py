@@ -1,8 +1,11 @@
-"""Tests for the LLM client adapters, using dummy clients instead of Bedrock or the Claude API."""
+"""Tests for the adapters, using dummy clients instead of Bedrock, the Claude API or Athena."""
 from types import SimpleNamespace  # a plain object whose attributes are set by keyword
 
-from adapters import AnthropicLlmClient, BedrockLlmClient
-from ask_types import LlmProvider
+import pytest
+
+from adapters import MIN_BILLED_BYTES, AnthropicLlmClient, AthenaQueryRunner, BedrockLlmClient
+from ask_types import AthenaQueryStoppedError, LlmProvider
+from test_run_athena import DummyAthena
 
 
 class DummyBedrock:
@@ -60,3 +63,59 @@ def test_anthropic_client_sends_its_model_id_and_returns_the_reply():
     assert dummy.calls[0]["max_tokens"] == 100
     assert "temperature" not in dummy.calls[0]  # the Claude API client rejects it
     assert client.provider == LlmProvider.ANTHROPIC
+
+
+# --- AthenaQueryRunner ---
+
+MB = 1024 ** 2
+TB = 1024 ** 4
+
+
+def make_runner(athena):
+    return AthenaQueryRunner(athena, "test_workgroup", price_usd_per_tb=5.0, query_timeout_seconds=10)
+
+
+def test_query_runner_returns_rows_bytes_and_cost():
+    runner = make_runner(DummyAthena(bytes_scanned=TB // 1024))  # 1 GB
+
+    result = runner.run_query("SELECT 1")
+
+    assert result.result_rows == [{"month": 1, "failures": 310}]
+    assert result.bytes_scanned == TB // 1024
+    assert result.cost_usd == pytest.approx(5.0 / 1024)
+
+
+def test_query_runner_runs_in_the_allowed_database_and_workgroup():
+    athena = DummyAthena()
+    make_runner(athena).run_query("SELECT 1")
+
+    assert athena.start_calls[0]["WorkGroup"] == "test_workgroup"
+    assert athena.start_calls[0]["QueryExecutionContext"]["Database"] == "db_smart_logs"
+
+
+def test_query_runner_charges_the_minimum_for_a_small_scan():
+    runner = make_runner(DummyAthena())
+    assert runner._calculate_cost_usd(82) == pytest.approx(5.0 * MIN_BILLED_BYTES / TB)
+
+
+def test_query_runner_rounds_a_scan_up_to_the_next_megabyte():
+    runner = make_runner(DummyAthena())
+    assert runner._calculate_cost_usd(MIN_BILLED_BYTES + 1) == pytest.approx(5.0 * (MIN_BILLED_BYTES + MB) / TB)
+
+
+def test_query_runner_raises_stopped_at_the_scan_cap():
+    athena = DummyAthena(state="CANCELLED", reason="Bytes scanned limit was exceeded")
+    with pytest.raises(AthenaQueryStoppedError):
+        make_runner(athena).run_query("SELECT 1")
+
+
+@pytest.mark.parametrize("state, reason", [
+    ("FAILED", "COLUMN_NOT_FOUND: Column 'modle' cannot be resolved"),
+    ("CANCELLED", "Query was cancelled by user"),  # a stop button, not the scan cap
+])
+def test_query_runner_passes_other_errors_on(state, reason):
+    athena = DummyAthena(state=state, reason=reason)
+    with pytest.raises(RuntimeError) as error:
+        make_runner(athena).run_query("SELECT 1")
+    assert not isinstance(error.value, AthenaQueryStoppedError)
+    assert reason in str(error.value)

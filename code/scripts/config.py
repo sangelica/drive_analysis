@@ -60,5 +60,17 @@ MODEL_ID_SETTING = "ANTHROPIC_MODEL_ID" if LLM_PROVIDER == "anthropic" else "BED
 MODEL_ID = os.environ.get(MODEL_ID_SETTING)
 # Region for Bedrock if the model isn't offered in your default AWS region; None uses the default.
 BEDROCK_REGION = os.environ.get("BEDROCK_REGION")
+
+# Question page settings (Phase 3: ask_drivestats.py, run_ask.py)
+# AWS profile in ~/.aws/config that acts as the app's role, e.g. 'drivestats-query'.
+# The question page refuses to run without it, so LLM-written SQL always runs under the role's policy.
+ASK_AWS_PROFILE = os.environ.get("ASK_AWS_PROFILE")
+# Athena workgroup with the 1 GB scan cap, e.g. 'drivestats_query_workgroup'.
+ASK_WORKGROUP = os.environ.get("ASK_WORKGROUP")
+# Athena price in US dollars per terabyte scanned, for the cost shown with each answer.
+ATHENA_PRICE_PER_TB = float(os.environ["ATHENA_PRICE_PER_TB"]) if os.environ.get("ATHENA_PRICE_PER_TB") else None
+# LIMIT added to each query and the most rows sent to the LLM.
+ASK_MAX_ROWS = int(os.environ.get("ASK_MAX_ROWS", "50"))
+
 # The Claude API key is not read here: the anthropic library reads ANTHROPIC_API_KEY
 # from the environment, which load_env() fills from .env.

@@ -6,13 +6,19 @@ import the other.
 from dataclasses import dataclass
 from enum import Enum
 
+# The only database and table a question may read. The G1 SQL Validator checks the
+# table name, and the Query Runner runs every query in this database.
+ALLOWED_DATABASE = "db_smart_logs"
+ALLOWED_TABLE_NAME = f"{ALLOWED_DATABASE}.drivestats"
+
 
 class AskStatus(str, Enum):
     """How a run ended. A str enum, so the value is saved as plain text, e.g. 'ok'."""
     OK = "ok"              # the query ran and the LLM answered
     NO_SQL = "no_sql"      # the data cannot answer the question, so no query was written
     REJECTED = "rejected"  # the G1 SQL Validator rejected the query
-    STOPPED = "stopped"    # Athena stopped the query, e.g. at the G2 Scan Cap
+    STOPPED = "stopped"    # Athena stopped the query at the G2 Scan Cap
+    FAILED = "failed"      # Athena failed the query for another reason, e.g. a misspelt column
 
 
 class LlmProvider(str, Enum):
@@ -30,4 +36,4 @@ class AthenaQueryResult:
 
 
 class AthenaQueryStoppedError(Exception):
-    """Raised by AthenaQueryRunner.run_query when Athena marks the query FAILED."""
+    """Raised by AthenaQueryRunner.run_query when the G2 Scan Cap stopped the query."""

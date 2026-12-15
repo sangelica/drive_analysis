@@ -166,6 +166,39 @@ def test_rejects_a_query_with_no_table():
     assert reject("SELECT 1") == "The query does not read db_smart_logs.drivestats."
 
 
+@pytest.mark.parametrize("sql", [
+    # a WITH inside a subquery defines a name only there, so it must not cover a table outside
+    "SELECT o.model FROM other_table AS o CROSS JOIN ("
+    " WITH other_table AS (SELECT model FROM db_smart_logs.drivestats WHERE year = 2025)"
+    " SELECT model FROM other_table) AS t",
+    "SELECT u.model FROM users u WHERE u.model IN ("
+    " WITH users AS (SELECT model FROM db_smart_logs.drivestats WHERE year = 2025)"
+    " SELECT model FROM users)",
+])
+def test_rejects_a_with_inside_a_subquery(sql):
+    assert reject(sql) == "The query may use WITH only at the start of the query."
+
+
+def test_accepts_a_with_query_whose_name_is_used_in_a_subquery():
+    accept("""WITH monthly AS (
+                SELECT month, SUM(failure) AS failures
+                FROM db_smart_logs.drivestats
+                WHERE year = 2025
+                GROUP BY month)
+              SELECT month FROM monthly WHERE failures = (SELECT MAX(failures) FROM monthly)""")
+
+
+# --- hidden columns ---
+
+@pytest.mark.parametrize("sql", [
+    'SELECT "$path", COUNT(*) AS n FROM db_smart_logs.drivestats WHERE year = 2025 GROUP BY "$path"',
+    'SELECT d."$file_size" FROM db_smart_logs.drivestats d WHERE year = 2025',
+    'SELECT model FROM db_smart_logs.drivestats WHERE year = 2025 AND "$file_modified_time" > 0',
+])
+def test_rejects_hidden_columns(sql):
+    assert reject(sql).startswith("The query reads the hidden column")
+
+
 # --- year filter ---
 
 @pytest.mark.parametrize("sql", [

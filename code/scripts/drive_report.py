@@ -27,6 +27,9 @@ QUERY_FILES = {
     "smart_signals": "13_report_smart_before_failure.sql",
 }
 
+# Athena's name for the Glue Data Catalog, where the drivestats table is defined.
+ATHENA_CATALOG = "AwsDataCatalog"
+
 # Models with fewer drive-days are left out of the model ranking, so a rare model
 # with one failure doesn't top the list. 50,000 is about 550 drives for a quarter.
 MIN_DRIVE_DAYS = 50000
@@ -101,7 +104,6 @@ def load_queries(quarter, sql_dir):
             .replace("${MIN_DRIVE_DAYS}", str(MIN_DRIVE_DAYS))
         )
         queries[name] = sql
-    print(f"loaded {len(queries)} queries for {quarter} from {sql_dir}")
     return queries
 
 
@@ -123,7 +125,8 @@ def convert_value(text):
         return text
 
 
-def run_athena(athena, sql, workgroup, output_location=None, timeout_seconds=300):
+def run_athena(athena, sql, workgroup, output_location=None, timeout_seconds=300,
+               with_bytes=False, database=None):
     """Run one query in Athena, wait for it, and return its rows.
 
     Args:
@@ -133,24 +136,32 @@ def run_athena(athena, sql, workgroup, output_location=None, timeout_seconds=300
         output_location: S3 location for the query results, e.g.
             's3://<bucket>/athena-results/'; None uses the workgroup's own setting.
         timeout_seconds: Give up waiting after this long.
+        with_bytes: Also return the bytes Athena scanned, to work out the cost.
+        database: Database for table names written without one, e.g. 'db_smart_logs';
+            None uses the session default.
 
     Returns:
         A list of rows, each a dict of column name -> value,
         e.g. [{'month': 1, 'failures': 310}, ...].
+        With with_bytes, a tuple (rows, bytes_scanned).
 
     Raises:
-        RuntimeError: the query failed or was cancelled.
+        RuntimeError: the query failed or was cancelled, e.g.
+            'Athena query CANCELLED: Bytes scanned limit was exceeded'.
         TimeoutError: the query did not finish in time.
     """
     params = {"QueryString": sql, "WorkGroup": workgroup}
     if output_location:
         params["ResultConfiguration"] = {"OutputLocation": output_location}
+    if database:
+        params["QueryExecutionContext"] = {"Catalog": ATHENA_CATALOG, "Database": database}
     query_id = athena.start_query_execution(**params)["QueryExecutionId"]
 
     # Athena runs queries in the background, so check its state until it finishes.
     waited = 0
     while True:
-        status = athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]["Status"]
+        execution = athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]
+        status = execution["Status"]
         state = status["State"]
         if state == "SUCCEEDED":
             break
@@ -172,6 +183,8 @@ def run_athena(athena, sql, workgroup, output_location=None, timeout_seconds=300
                 header = values
             else:
                 rows.append({col: convert_value(v) for col, v in zip(header, values)})
+    if with_bytes:
+        return rows, execution["Statistics"]["DataScannedInBytes"]
     return rows
 
 
@@ -197,7 +210,6 @@ def query_athena(athena, quarter, sql_dir, workgroup, output_location=None):
     for name, sql in load_queries(quarter, sql_dir).items():
         print(f"running {name} ...")
         facts[name] = run_athena(athena, sql, workgroup, output_location)
-    print(facts)
     return facts
 
 
@@ -217,7 +229,6 @@ def load_glossary(smart_csv, smart_ids):
             if int(row["smart_id"]) in smart_ids:
                 name = row["name"] or "vendor-specific"
                 lines.append(f"smart_{row['smart_id']} ({name}): {row['meaning']}")
-    print(lines)
     return "\n".join(lines)
 
 
@@ -346,7 +357,6 @@ def make_report(athena, llm, quarter, sql_dir, smart_csv, model_id,
     facts = query_athena(athena, quarter, sql_dir, workgroup, output_location)
     prompt = build_prompt(facts, load_glossary(smart_csv, REPORT_SMART_IDS))
     print(f"asking {provider} ({model_id}) ...")
-    print(prompt)
     report = ask_model(llm, provider, model_id, SYSTEM_RULES, prompt)
     return report, facts
 
