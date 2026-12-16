@@ -12,19 +12,14 @@ and the provider's model ID set in .env:
 """
 import argparse
 
-import anthropic  # Anthropic's client for the Claude API
-import boto3
-
-from adapters import AnthropicLlmClient, AthenaQueryRunner, BedrockLlmClient
-from ask_drivestats import answer_user_question, build_schema_context
+from ask_drivestats import answer_user_question
+from ask_factory import build_ask_dependencies
+from drive_report import add_costs
 from run_sql_writer import SAMPLE_QUESTIONS
 
 # The first three sample questions; their answers can be checked against
 # data/sample_reports/2025Q1_facts.json.
 CHECK_QUESTIONS = SAMPLE_QUESTIONS[:3]
-
-# Long enough for a query over one quarter, short enough to notice a stuck query.
-QUERY_TIMEOUT_SECONDS = 120
 
 
 def parse_args(argv=None):
@@ -42,35 +37,19 @@ def parse_args(argv=None):
 
 
 def main():
-    from config import (ASK_AWS_PROFILE, ASK_MAX_ROWS, ASK_WORKGROUP, ATHENA_PRICE_PER_TB,
-                        BEDROCK_REGION, LLM_PROVIDER, MODEL_ID, MODEL_ID_SETTING, SMART_CSV, SQL_DIR)
-
     args = parse_args()
-    # Every setting must be in .env; without ASK_AWS_PROFILE the query would run as your own IAM user.
-    for name, value in [("ASK_AWS_PROFILE", ASK_AWS_PROFILE), ("ASK_WORKGROUP", ASK_WORKGROUP),
-                        ("ATHENA_PRICE_PER_TB", ATHENA_PRICE_PER_TB), (MODEL_ID_SETTING, MODEL_ID)]:
-        if not value:
-            raise SystemExit(f"{name} is not set in .env or the environment")
+    # Builds the same clients as the question page; it stops when a setting is missing,
+    # so the query never runs as your own IAM user.
+    try:
+        query_runner, llm_client, history_store, schema_context, max_result_rows = build_ask_dependencies()
+    except ValueError as error:
+        raise SystemExit(str(error))
 
-    # Athena runs as the app's role, so the G3 Access Policy limits every query.
-    role_session = boto3.Session(profile_name=ASK_AWS_PROFILE)
-    query_runner = AthenaQueryRunner(role_session.client("athena"), ASK_WORKGROUP,
-                                     ATHENA_PRICE_PER_TB, QUERY_TIMEOUT_SECONDS)
-
-    if LLM_PROVIDER == "anthropic":
-        # reads ANTHROPIC_API_KEY, which config loaded from .env
-        llm_client = AnthropicLlmClient(anthropic.Anthropic(), MODEL_ID)
-    else:
-        # The role may only use Athena, Glue and S3, so Bedrock uses your default credentials.
-        bedrock = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)  # None = default region
-        llm_client = BedrockLlmClient(bedrock, MODEL_ID)
-
-    schema_context = build_schema_context(SQL_DIR, SMART_CSV)
     questions = [args.question] if args.question else CHECK_QUESTIONS
 
-    total_cost_usd = 0.0
+    question_costs = []
     for number, question in enumerate(questions, start=1):
-        result = answer_user_question(query_runner, llm_client, question, schema_context, ASK_MAX_ROWS)
+        result = answer_user_question(query_runner, llm_client, question, schema_context, max_result_rows)
         print(f"\n=== {number}. {question}")
         print(f"Status: {result['status'].value}")
         if result["failure_reason"]:
@@ -82,11 +61,21 @@ def main():
         if result["result_rows"] is not None:
             print(f"Rows ({len(result['result_rows'])}): {result['result_rows'][:10]}")
             print(f"Scanned: {result['bytes_scanned']:,} bytes, cost ${result['cost_usd']:.6f}")
-            total_cost_usd += result["cost_usd"]
         if result["answer_text"]:
             print(f"Answer: {result['answer_text']}")
             print(f"How: {result['query_explanation']}")
-    print(f"\nTotal Athena cost: ${total_cost_usd:.6f}")
+        print(f"LLM tokens: SQL Writer {result['sql_writer_input_tokens']:,} in + "
+              f"{result['sql_writer_output_tokens']:,} out", end="")
+        if result["answer_writer_input_tokens"] is not None:
+            print(f", Answer Writer {result['answer_writer_input_tokens']:,} in + "
+                  f"{result['answer_writer_output_tokens']:,} out", end="")
+        print()
+        question_costs.append(result["total_cost_usd"])
+    total_cost_usd = add_costs(question_costs)
+    if total_cost_usd is None:
+        print("\nTotal cost: unknown, because LLM_INPUT_PRICE_PER_MTOK or LLM_OUTPUT_PRICE_PER_MTOK is not set")
+    else:
+        print(f"\nTotal cost (Athena and LLM): ${total_cost_usd:.6f}")
 
 
 if __name__ == "__main__":

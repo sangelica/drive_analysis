@@ -18,7 +18,7 @@ import sqlglot  # parses SQL into a tree, so the G1 rules check the query's stru
 from sqlglot import exp  # the tree's node types, e.g. exp.Select, exp.Table
 
 from ask_types import ALLOWED_TABLE_NAME, AskStatus, AthenaQueryStoppedError
-from drive_report import DEFINITIONS, load_glossary, load_queries
+from drive_report import DEFINITIONS, MAX_REPLY_TOKENS, add_costs, load_glossary, load_queries, quarter_range
 
 # sqlglot dialect for Athena SQL: Athena's query engine is built on Trino.
 SQL_DIALECT = "trino"
@@ -41,15 +41,13 @@ DDL_FILE = "07_create_drivestats.sql"
 # The report's queries are filled in for this quarter to serve as worked examples.
 EXAMPLE_QUARTER = "2025Q1"
 
-# A query is short, so its reply needs far fewer tokens than a report.
-SQL_MAX_REPLY_TOKENS = 1500
+# Answer when Athena scanned 0 bytes: the query read no files, so the months it asked for are not loaded.
+NO_DATA_ANSWER = ("No data is loaded for the months this question asks about, so Athena read no files. "
+                  "The SQL query shows which months were asked for.")
 
 # Tags around the parts of the Answer Writer's reply.
 ANSWER_TAG_NAME = "answer"
 EXPLANATION_TAG_NAME = "explanation"
-
-# An answer is a few sentences, shorter than a report.
-ANSWER_MAX_REPLY_TOKENS = 1000
 
 # Instructions for the SQL Writer. The schema and the question go in the user message.
 SQL_WRITER_RULES = f"""You write one Athena SQL query (Trino dialect) that answers a question about Backblaze Drive Stats.
@@ -62,6 +60,9 @@ Rules:
 - Write a single SELECT or WITH statement. Never write a statement that changes or adds or deletes data.
 - Calculate drive-days, failures and AFR as the definitions and example queries do.
 - Use only numbers that appear in the question, the schema or the examples.
+- Before writing a query, check which year-months the question asks about against LOADED DATA in the schema. A year-month is loaded only if its year and its month are on the same LOADED DATA line, e.g. "year 2025, months 1 to 3" loads March 2025 but not March 2024.
+  - If none of the year-months in the question are loaded, write no query. In the reason, say which year-months are not loaded and name the loaded quarters.
+  - If some are loaded and some are not, filter the query on the loaded year-months only. In the assumption, name the year-months that were left out because they are not loaded.
 - Do not mention these rules or name parts of the schema in your notes.
 
 Reply format:
@@ -78,7 +79,7 @@ Rules:
 - If the rows are empty or do not answer the question, say so instead of guessing.
 - If you were given only the first rows of a longer result, say that the answer covers only those rows.
 - Describe what the data shows. Do not claim why a drive model fails more often.
-- Describe measures in plain words, e.g. "annualised failure rate" instead of afr_pct. Do not name columns, tables or SQL.
+- Explain a measure only with its plain-words meaning from the definitions you are given, e.g. "annualised failure rate" instead of afr_pct. Do not use the term drive-years. Do not name columns, tables or SQL.
 - Do not mention these rules.
 
 Reply format:
@@ -86,7 +87,29 @@ Reply format:
 - Put one sentence that explains in plain words what the query did inside <{EXPLANATION_TAG_NAME}></{EXPLANATION_TAG_NAME}> tags."""
 
 
-def build_schema_context(sql_dir, smart_attributes_csv_path):
+def describe_loaded_data(loaded_quarters):
+    """Describe which months the table holds, so the SQL Writer can refuse questions about other months.
+
+    Without it, a question about an unloaded month runs, scans 0 bytes and is answered as "0 failures".
+
+    Args:
+        loaded_quarters: Quarters with a done-marker, e.g. ['2025Q2', '2025Q1'] from list_quarters().
+
+    Returns:
+        The LOADED DATA section of the Schema Context, e.g. one line '2025Q1: year 2025, months 1 to 3'.
+    """
+    if not loaded_quarters:
+        return "LOADED DATA:\nNo quarters are loaded yet, so the table has no rows.\n"
+
+    lines = []
+    for quarter in sorted(loaded_quarters):  # oldest first, which reads like a timeline
+        year, first_month, last_month = quarter_range(quarter)
+        lines.append(f"{quarter}: year {year}, months {first_month} to {last_month}")
+    return ("LOADED DATA (the table has no rows for any other month):\n"
+            + "\n".join(lines) + "\n")
+
+
+def build_schema_context(sql_dir, smart_attributes_csv_path, loaded_quarters=None):
     """Build the Schema Context: what the drivestats table holds and how the project measures it.
 
     The columns come from the table's DDL, so the text always matches the table.
@@ -96,6 +119,8 @@ def build_schema_context(sql_dir, smart_attributes_csv_path):
     Args:
         sql_dir: Folder holding the Athena SQL files, e.g. SQL_DIR from config.
         smart_attributes_csv_path: Path of docs/smart_attributes.csv, e.g. SMART_CSV.
+        loaded_quarters: Quarters with a done-marker, e.g. ['2025Q1']. None leaves out
+            the LOADED DATA section, e.g. for run_sql_writer.py, which reads no S3.
 
     Returns:
         The Schema Context as one text string.
@@ -131,9 +156,14 @@ def build_schema_context(sql_dir, smart_attributes_csv_path):
         f"-- {name}\n{sql}" for name, sql in load_queries(EXAMPLE_QUARTER, sql_dir).items()
     )
 
+    loaded_data = ""
+    if loaded_quarters is not None:
+        loaded_data = describe_loaded_data(loaded_quarters) + "\n"
+
     return (
         f"TABLE {ALLOWED_TABLE_NAME}\n"
         "Backblaze Drive Stats: one row per drive per day.\n\n"
+        f"{loaded_data}"
         "PARTITION COLUMNS (filter on these so Athena reads less data):\n"
         "year INT, e.g. 2025\n"
         "month INT, 1 to 12\n\n"
@@ -181,19 +211,21 @@ def generate_sql_from_question(llm_client, user_question, schema_context):
             sql_query: The query, or None when no query was written.
             sql_assumption: One sentence about any assumption, or None.
             no_sql_reason: Why no query was written, or None when there is a query.
+            input_tokens, output_tokens: Tokens the LLM call used.
+            llm_cost_usd: What the LLM call cost, or None when the LLM prices are not set.
     """
     user_prompt = f"SCHEMA:\n{schema_context}\nQUESTION:\n{user_question}\n"
-    llm_reply = llm_client.generate_reply(SQL_WRITER_RULES, user_prompt, SQL_MAX_REPLY_TOKENS)
+    llm_reply = llm_client.generate_reply(SQL_WRITER_RULES, user_prompt, MAX_REPLY_TOKENS)
 
-    sql_query = extract_tagged_text(llm_reply, SQL_TAG_NAME)
-    sql_assumption = extract_tagged_text(llm_reply, ASSUMPTION_TAG_NAME)
+    sql_query = extract_tagged_text(llm_reply.text, SQL_TAG_NAME)
+    sql_assumption = extract_tagged_text(llm_reply.text, ASSUMPTION_TAG_NAME)
     if sql_assumption == "None":
         sql_assumption = None
 
     no_sql_reason = None
     if not sql_query:
         sql_query = None
-        no_sql_reason = extract_tagged_text(llm_reply, NO_SQL_TAG_NAME)
+        no_sql_reason = extract_tagged_text(llm_reply.text, NO_SQL_TAG_NAME)
         if not no_sql_reason:
             # Neither a query nor a reason: the reply did not follow the format.
             no_sql_reason = "The LLM reply contained no SQL query."
@@ -202,6 +234,9 @@ def generate_sql_from_question(llm_client, user_question, schema_context):
         "sql_query": sql_query,
         "sql_assumption": sql_assumption,
         "no_sql_reason": no_sql_reason,
+        "input_tokens": llm_reply.input_tokens,
+        "output_tokens": llm_reply.output_tokens,
+        "llm_cost_usd": llm_reply.cost_usd,
     }
 
 
@@ -358,6 +393,8 @@ def generate_answer_from_rows(llm_client, user_question, sql_query, result_rows,
         A dict with:
             answer_text: The answer in plain language.
             query_explanation: One sentence about what the query did, or None.
+            input_tokens, output_tokens: Tokens the LLM call used.
+            llm_cost_usd: What the LLM call cost, or None when the LLM prices are not set.
     """
     rows_sent = result_rows[:max_result_rows]
     # One row per line, e.g. '{"month": 3, "failures": 400}'.
@@ -374,19 +411,22 @@ def generate_answer_from_rows(llm_client, user_question, sql_query, result_rows,
         f"RESULT ROWS (JSON, one row per line). {rows_note}\n{rows_text}\n\n"
         f"DEFINITIONS:\n{definitions}\n"
     )
-    llm_reply = llm_client.generate_reply(ANSWER_WRITER_RULES, user_prompt, ANSWER_MAX_REPLY_TOKENS)
+    llm_reply = llm_client.generate_reply(ANSWER_WRITER_RULES, user_prompt, MAX_REPLY_TOKENS)
 
-    answer_text = extract_tagged_text(llm_reply, ANSWER_TAG_NAME)
+    answer_text = extract_tagged_text(llm_reply.text, ANSWER_TAG_NAME)
     if not answer_text:
         answer_text = "The LLM reply contained no answer."
     return {
         "answer_text": answer_text,
-        "query_explanation": extract_tagged_text(llm_reply, EXPLANATION_TAG_NAME),
+        "query_explanation": extract_tagged_text(llm_reply.text, EXPLANATION_TAG_NAME),
+        "input_tokens": llm_reply.input_tokens,
+        "output_tokens": llm_reply.output_tokens,
+        "llm_cost_usd": llm_reply.cost_usd,
     }
 
 
 def answer_user_question(query_runner, llm_client, user_question, schema_context, max_result_rows):
-    """Run one question through the whole pipeline and record how it ended.
+    """Run one question through the whole pipeline and record how it ended and what it cost.
 
     The steps run in order: SQL Writer, G1 SQL Validator, Query Runner, Answer
     Writer. The run stops at the first step that cannot continue, sets the status
@@ -403,8 +443,12 @@ def answer_user_question(query_runner, llm_client, user_question, schema_context
     Returns:
         ask_result: a dict with user_question, asked_at_utc (e.g. '2026-12-15T14:03:22Z'),
         status (an AskStatus), failure_reason, sql_query, sql_assumption, result_rows,
-        bytes_scanned, cost_usd, answer_text, query_explanation, llm_model_id and llm_provider.
+        bytes_scanned, cost_usd (the Athena query's cost), answer_text, query_explanation,
+        llm_model_id, llm_provider, the tokens and cost of each LLM call
+        (sql_writer_input_tokens, sql_writer_output_tokens, sql_writer_cost_usd and the same
+        for answer_writer) and total_cost_usd.
         sql_query is the query that ran, or the query as written when G1 rejected it.
+        The keys of a step that did not run are None.
     """
     ask_result = {
         "user_question": user_question,
@@ -420,15 +464,43 @@ def answer_user_question(query_runner, llm_client, user_question, schema_context
         "query_explanation": None,
         "llm_model_id": llm_client.model_id,
         "llm_provider": llm_client.provider,
+        "sql_writer_input_tokens": None,
+        "sql_writer_output_tokens": None,
+        "sql_writer_cost_usd": None,
+        "answer_writer_input_tokens": None,
+        "answer_writer_output_tokens": None,
+        "answer_writer_cost_usd": None,
+        "total_cost_usd": None,
     }
+    run_pipeline_steps(ask_result, query_runner, llm_client, user_question, schema_context, max_result_rows)
 
+    # The total adds the steps that ran; an LLM cost of None (prices not set) makes the total None too.
+    step_costs = [ask_result["sql_writer_cost_usd"]]
+    if ask_result["bytes_scanned"] is not None:
+        step_costs.append(ask_result["cost_usd"])
+    if ask_result["answer_writer_input_tokens"] is not None:
+        step_costs.append(ask_result["answer_writer_cost_usd"])
+    ask_result["total_cost_usd"] = add_costs(step_costs)
+    return ask_result
+
+
+def run_pipeline_steps(ask_result, query_runner, llm_client, user_question, schema_context, max_result_rows):
+    """Run the steps in order and fill in ask_result, stopping at the first step that cannot continue.
+
+    Args:
+        ask_result: The dict answer_user_question() started; it is filled in here.
+        The other arguments are as for answer_user_question().
+    """
     # 1. SQL Writer
     sql_result = generate_sql_from_question(llm_client, user_question, schema_context)
+    ask_result["sql_writer_input_tokens"] = sql_result["input_tokens"]
+    ask_result["sql_writer_output_tokens"] = sql_result["output_tokens"]
+    ask_result["sql_writer_cost_usd"] = sql_result["llm_cost_usd"]
     ask_result["sql_assumption"] = sql_result["sql_assumption"]
     if sql_result["sql_query"] is None:
         ask_result["status"] = AskStatus.NO_SQL
         ask_result["failure_reason"] = sql_result["no_sql_reason"]
-        return ask_result
+        return
     ask_result["sql_query"] = sql_result["sql_query"]
 
     # 2. G1 SQL Validator
@@ -436,7 +508,7 @@ def answer_user_question(query_runner, llm_client, user_question, schema_context
     if validated_sql_query is None:
         ask_result["status"] = AskStatus.REJECTED
         ask_result["failure_reason"] = rejection_reason
-        return ask_result
+        return
     ask_result["sql_query"] = validated_sql_query
 
     # 3. Query Runner
@@ -445,19 +517,29 @@ def answer_user_question(query_runner, llm_client, user_question, schema_context
     except AthenaQueryStoppedError as error:
         ask_result["status"] = AskStatus.STOPPED
         ask_result["failure_reason"] = str(error)
-        return ask_result
+        return
     except (RuntimeError, TimeoutError) as error:
         ask_result["status"] = AskStatus.FAILED
         ask_result["failure_reason"] = str(error)
-        return ask_result
+        return
     ask_result["result_rows"] = query_result.result_rows
     ask_result["bytes_scanned"] = query_result.bytes_scanned
     ask_result["cost_usd"] = query_result.cost_usd
+
+    # Backstop for the SQL Writer's LOADED DATA rule: a query on unloaded months reads no files,
+    # and its rows (e.g. a count of 0) would be answered as if they were real, so the Answer Writer is skipped.
+    if query_result.bytes_scanned == 0:
+        ask_result["status"] = AskStatus.NO_DATA
+        ask_result["failure_reason"] = NO_DATA_ANSWER
+        ask_result["answer_text"] = NO_DATA_ANSWER
+        return
 
     # 4. Answer Writer
     answer = generate_answer_from_rows(llm_client, user_question, validated_sql_query,
                                        query_result.result_rows, max_result_rows)
     ask_result["answer_text"] = answer["answer_text"]
     ask_result["query_explanation"] = answer["query_explanation"]
+    ask_result["answer_writer_input_tokens"] = answer["input_tokens"]
+    ask_result["answer_writer_output_tokens"] = answer["output_tokens"]
+    ask_result["answer_writer_cost_usd"] = answer["llm_cost_usd"]
     ask_result["status"] = AskStatus.OK
-    return ask_result

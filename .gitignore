@@ -22,6 +22,8 @@ data/csv/*.csv
 code/tests/output/
 # Security review findings with example bypass queries: kept local, never pushed
 docs/security_notes.md
+# Screen recordings: 14–52 MB; the README uses the GIFs made from them
+docs/*.mov
 
 # Claude Code local settings
 .claude/

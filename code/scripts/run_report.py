@@ -43,8 +43,14 @@ def parse_args(argv=None):
     return args
 
 
+def format_cost(cost_usd):
+    """A cost to six decimals, e.g. 0.0000477 -> '$0.000048'. None means a price is not set in .env."""
+    return "price not set" if cost_usd is None else f"${cost_usd:.6f}"
+
+
 def main():
-    from config import (ATHENA_OUTPUT, ATHENA_WORKGROUP, BEDROCK_REGION, BUCKET, LLM_PROVIDER,
+    from config import (ATHENA_OUTPUT, ATHENA_PRICE_PER_TB, ATHENA_WORKGROUP, BEDROCK_REGION, BUCKET,
+                        LLM_INPUT_PRICE_PER_MTOK, LLM_OUTPUT_PRICE_PER_MTOK, LLM_PROVIDER,
                         MODEL_ID, MODEL_ID_SETTING, REPORT_PREFIX, SMART_CSV, SQL_DIR)
 
     args = parse_args()
@@ -57,19 +63,23 @@ def main():
     else:
         llm = boto3.client("bedrock-runtime", region_name=BEDROCK_REGION)  # None = default region
 
-    report, facts = drive_report.make_report(
+    report, facts, run_cost = drive_report.make_report(
         athena, llm, args.quarter, SQL_DIR, SMART_CSV, MODEL_ID,
         ATHENA_WORKGROUP, ATHENA_OUTPUT, LLM_PROVIDER,
+        ATHENA_PRICE_PER_TB, LLM_INPUT_PRICE_PER_MTOK, LLM_OUTPUT_PRICE_PER_MTOK,
     )
     print("\n" + report + "\n")
+    # e.g. 'Cost: $0.001548 (Athena $0.000243, LLM 9,800 in + 650 out tokens $0.001305)'
+    athena_total = drive_report.add_costs([query["cost_usd"] for query in run_cost["athena_queries"]])
+    llm_call = run_cost["llm_call"]
+    print(f"Cost: {format_cost(run_cost['total_cost_usd'])} (Athena {format_cost(athena_total)}, "
+          f"LLM {llm_call['input_tokens']:,} in + {llm_call['output_tokens']:,} out tokens "
+          f"{format_cost(llm_call['cost_usd'])})")
 
     if not args.no_save:
         s3 = boto3.client("s3")
-        report_uri, facts_uri = drive_report.save_report(
-            s3, BUCKET, REPORT_PREFIX, args.quarter, report, facts,
-        )
-        print(f"saved {report_uri}")
-        print(f"saved {facts_uri}")
+        for uri in drive_report.save_report(s3, BUCKET, REPORT_PREFIX, args.quarter, report, facts, run_cost):
+            print(f"saved {uri}")
 
 
 if __name__ == "__main__":

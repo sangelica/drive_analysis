@@ -3,7 +3,7 @@ from ask_types import ALLOWED_DATABASE, ALLOWED_TABLE_NAME, AskStatus, LlmProvid
 
 
 def test_ask_status_values_are_plain_text():
-    assert [s.value for s in AskStatus] == ["ok", "no_sql", "rejected", "stopped", "failed"]
+    assert [s.value for s in AskStatus] == ["ok", "no_sql", "no_data", "rejected", "stopped", "failed"]
     assert AskStatus.OK == "ok"  # a str enum compares equal to its text
 
 

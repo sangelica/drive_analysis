@@ -4,8 +4,63 @@ A serverless data lake on AWS that turns Backblaze's public drive telemetry
 (daily SMART snapshots of HDDs and SSDs, one row per drive per day) into queryable
 tables, and uses Claude, Anthropic's large language model (LLM), to explain the data in
 plain English. Each quarter, Athena computes the reliability figures, and Claude writes a
-reliability report that uses only those figures. The project also measures how storage
-format and partitioning affect query cost and speed.
+reliability report that uses only those figures. A user can also ask their own question
+about the drive data in plain English. From the question, Claude writes an Athena SQL
+query, and after the query has passed three guardrails and Athena has run it, Claude
+turns the result rows back into a plain-English answer that uses only numbers from those
+rows. The project also measures how storage format and partitioning affect query cost
+and speed.
+
+<details>
+<summary><b>Contents</b></summary>
+
+- [Introduction and overview](#introduction-and-overview)
+  - [How AI is used](#how-ai-is-used)
+  - [Output: quarterly drive reliability report](#output-quarterly-drive-reliability-report)
+  - [Output: answers to questions in plain English](#output-answers-to-questions-in-plain-english)
+- [System architecture](#system-architecture)
+  - [Ingest pipeline: from Backblaze to Athena](#ingest-pipeline-from-backblaze-to-athena)
+  - [Quarterly reliability report](#quarterly-reliability-report)
+  - [Questions in plain English: text-to-SQL and SQL-to-text](#questions-in-plain-english-text-to-sql-and-sql-to-text)
+- [Data design](#data-design)
+  - [S3 layout](#s3-layout)
+  - [Athena table drivestats](#athena-table-drivestats)
+  - [Done-marker](#done-marker)
+  - [Query History record](#query-history-record)
+- [Interface design](#interface-design)
+  - [Ingest pipeline interfaces](#ingest-pipeline-interfaces)
+  - [Report interfaces](#report-interfaces)
+  - [Security Guardrails](#security-guardrails)
+- [Component design](#component-design)
+  - [Ingest and report modules](#ingest-and-report-modules)
+  - [Repository layout](#repository-layout)
+- [User interface design](#user-interface-design)
+- [Assumptions and dependencies](#assumptions-and-dependencies)
+  - [Python environment setup](#python-environment-setup)
+  - [Run the report](#run-the-report)
+  - [Ask a question](#ask-a-question)
+- [Development phases (step by step execution)](#development-phases-step-by-step-execution)
+  - [Phase 3: questions in plain English (in progress)](#phase-3-questions-in-plain-english-in-progress)
+    - [Background and goals](#background-and-goals)
+    - [Progress](#progress)
+  - [Phase 2: automated ingest (ongoing)](#phase-2-automated-ingest-ongoing)
+    - [Background and goals](#background-and-goals-1)
+    - [Progress](#progress-1)
+    - [Experiment: query performance with and without partitioning](#experiment-query-performance-with-and-without-partitioning)
+  - [Phase 1: prototype (done)](#phase-1-prototype-done)
+    - [Background and goals](#background-and-goals-2)
+    - [What I built](#what-i-built)
+    - [Results: CSV vs Parquet](#results-csv-vs-parquet)
+    - [Lessons learned](#lessons-learned)
+    - [How to reproduce Phase 1](#how-to-reproduce-phase-1)
+  - [Roadmap](#roadmap)
+- [Terminologies (Glossary)](#terminologies-glossary)
+- [References](#references)
+  - [Data source](#data-source)
+
+</details>
+
+## Introduction and overview
 
 **SMART** (Self-Monitoring, Analysis and Reporting Technology) is a monitoring system
 built into hard drives and SSDs. Each drive keeps counters for its own health, such as
@@ -18,18 +73,19 @@ they fail and lose data. In this dataset each SMART attribute is a pair of colum
 
 Backblaze publishes daily health data for 300,000+ drives. This project builds the
 pipeline a data team would use to answer questions such as *which drive models fail
-most often?*, and uses an LLM to turn the answers into plain-English reports. It starts
+most often?*, and uses an LLM to turn the answers into plain-English reports and to
+answer the user's own questions. It starts
 with the smallest version that works end to end, then adds automation, security and
 infrastructure as code in later phases.
 
-## How AI is used
+### How AI is used
 
 | Use | What the AI does | What keeps it reliable | Status |
 | --- | --- | --- | --- |
 | Quarterly report | From the figures that Athena computes, Claude writes a reliability report for the quarter. | The prompt allows only numbers from the figures, and the figures are saved next to the report so that every number can be checked. | Done |
 | Questions in plain English | From a question that the user types, Claude writes an Athena SQL query, and after Athena runs it, Claude answers from the result rows. | The SQL must pass three guards before it runs: a SQL validator, a 1 GB scan cap per query and an IAM role that can only read the drive data. | Phase 3, in progress |
 
-## Output: quarterly drive reliability report
+### Output: quarterly drive reliability report
 
 **Read the sample report: [data/sample_reports/2025Q1.md](data/sample_reports/2025Q1.md)**
 
@@ -48,10 +104,20 @@ excerpt from the Q1 2025 report:
 > | ST14000NM0138 | 117,692 | 22 | 6.82 |
 > | HGST HUH721212ALN604 | 911,546 | 124 | 4.97 |
 
+The recording below shows the Quarterly report page generating the 2025Q2 report. The
+wait while Athena runs the queries and Claude writes the report is shortened, and the
+scroll through the report plays at 1.5× speed. The Query Cost table at the end shows that this run cost
+$0.001704: four Athena queries and one LLM call of 2,701 input and 2,457 output tokens.
+
+![The Quarterly report page generates the 2025Q2 report, shows four headline tiles and the report, then opens Facts behind this report and the Query Cost table with a total of $0.001704](docs/reliability_report_generation_small.gif)
+
 **Where it came from.** Every number in the report was computed by Athena, and a
 Claude model wrote the text around those numbers.
 
-1. The ingest pipeline loaded Backblaze's Q1 2025 data into S3 as partitioned Parquet
+1. The ingest pipeline loaded Backblaze's Q1 2025 data into S3 as partitioned Parquet.
+   In this pipeline, EventBridge Scheduler triggers the Lambda `check_and_ingest` every
+   Monday. The Lambda downloads the new quarter's ZIP from Backblaze into S3 and starts
+   the Glue job that converts it to one Parquet file per day
    (see [Ingest pipeline: from Backblaze to Athena](#ingest-pipeline-from-backblaze-to-athena)).
 2. `code/scripts/drive_report.py` ran four SQL queries in Athena
    (`code/athena_sql/10` to `13`) for totals, failure rate by model, failures by month
@@ -68,33 +134,35 @@ Claude model wrote the text around those numbers.
 How it works and how to run it are in
 [Quarterly reliability report](#quarterly-reliability-report).
 
-## Contents
+### Output: Ask a question (plain text to SQL query functionality)
 
-- [How AI is used](#how-ai-is-used)
-- [Output: quarterly drive reliability report](#output-quarterly-drive-reliability-report)
-- [Architecture](#architecture)
-  - [Ingest pipeline: from Backblaze to Athena](#ingest-pipeline-from-backblaze-to-athena)
-  - [Quarterly reliability report](#quarterly-reliability-report)
-- [Development phases](#development-phases)
-  - [Phase 2: automated ingest (ongoing)](#phase-2-automated-ingest-ongoing)
-    - [Background and goals](#background-and-goals)
-    - [Progress](#progress)
-    - [Experiment: query performance with and without partitioning](#experiment-query-performance-with-and-without-partitioning)
-  - [Phase 1: prototype (done)](#phase-1-prototype-done)
-    - [Background and goals](#background-and-goals-1)
-    - [Architecture](#architecture-1)
-    - [What I built](#what-i-built)
-    - [Results: CSV vs Parquet](#results-csv-vs-parquet)
-    - [Lessons learned](#lessons-learned)
-    - [How to reproduce Phase 1](#how-to-reproduce-phase-1)
-- [Roadmap](#roadmap)
-- [Repository layout](#repository-layout)
-- [Python environment setup](#python-environment-setup)
-- [Data source](#data-source)
+On the Ask a question page of the Streamlit app, the user types a question about the
+drive data, such as "Which models had the highest AFR in 2024?", and gets an answer
+without writing SQL. From the question, Claude writes an Athena SQL query (text-to-SQL).
+After three guardrails have checked the query and Athena has run it, Claude writes the
+answer from the result rows only (SQL-to-text). The page shows the answer first, followed
+by the result table, the SQL query and the cost of each step.
 
-## Architecture
+In the recording below, the user asks "How many drives failed each month in 2025Q1?". The
+wait is shortened, and the rest plays at 1.5× speed. Claude answers:
 
-The system has two parts. The ingest pipeline loads each new quarter of Backblaze data into Athena, and the quarterly reliability report turns that data into a written report.
+> In the first quarter of 2025, 377 drives failed in month 1 (January), 322 in month 2
+> (February), and 368 in month 3 (March).
+
+The three months add up to 1,067 failures, the same total as the Q1 2025 report above.
+The SQL query tab shows the query that Claude wrote, with the `year` filter and the
+`LIMIT 50` that the G1 SQL Validator requires. The Query Cost table shows that the
+question cost $0.000991: two LLM calls and one Athena query that scanned 13,551 bytes,
+billed as 10 MB.
+
+![The Ask a question page answers "How many drives failed each month in 2025Q1?" with 377, 322 and 368 failures for January to March, then shows the result table, the SQL query and the Query Cost table with a total of $0.000991](docs/sql_to_text.gif)
+
+How it works and how to run it are in
+[Questions in plain English](#questions-in-plain-english-text-to-sql-and-sql-to-text).
+
+## System architecture
+
+The system has three parts. The ingest pipeline loads each new quarter of Backblaze data into Athena. The quarterly reliability report turns that data into a written report. The question page answers a user's own questions about the same data.
 
 ### Ingest pipeline: from Backblaze to Athena
 
@@ -122,7 +190,8 @@ flowchart LR
 | S3 `curated/drivestats/` | This folder holds one Parquet file per day, stored as `year=YYYY/month=MM/YYYY-MM-DD.parquet`. Each day always lands at the same key, so a re-run overwrites the file instead of adding a duplicate. |
 | Athena `drivestats` | This table makes the Parquet output queryable through Athena. Every SMART column has a comment that says what it measures. |
 
-Loaded so far: Q1 2025 (90 days, about 309,000 drives a day).
+Loaded so far: Q1 2025 (90 days, about 309,000 drives a day) and Q2 2025 (91 days, about
+317,000 drives a day).
 
 ### Quarterly reliability report
 
@@ -145,7 +214,7 @@ flowchart LR
 | `code/athena_sql/10` to `13` | These four queries compute the facts for one quarter. They return the totals, the 20 models with the highest failure rate, failures by month, and how often five SMART warning signs are non-zero on failure days compared with other days. |
 | `code/scripts/drive_report.py` | This module runs the queries, builds the prompt and calls the model. It has no UI code and does not import `config`, so it can move to a Lambda later. |
 | `code/scripts/run_report.py` | This command-line script makes the report for one quarter and saves it to S3. With `--no-save` it only prints the report. |
-| `code/app/streamlit_app.py` | This local web app lists the loaded quarters, shows saved reports and generates new ones. |
+| `code/app/pages/report.py` | This page of the local Streamlit app lets the user pick a loaded quarter, shows its saved report with the facts and the cost behind it, and generates a new report. |
 | `docs/smart_attributes.csv` | This file supplies the plain-language meaning of each SMART attribute, which is sent to the model as a glossary. |
 
 The model's rules are in `SYSTEM_RULES` in `drive_report.py`. The most important rule
@@ -157,7 +226,339 @@ next to every report, so any number can be checked.
 The sample report was made with the Claude API, because the Bedrock quota for this new
 AWS account was still 0. Switching back to Bedrock needs no code change.
 
-#### Run the report
+**Generating a report in the app.** On the Quarterly report page of the Streamlit app,
+the user picks a loaded quarter from the Quarter list, which shows the newest quarter
+first. When no report is saved for that quarter yet, the page shows a **Generate report**
+button. When a report is already saved, the button reads **Regenerate report**, and it
+writes a new report from the latest data that replaces the saved one. Either button runs
+the same `make_report` and `save_report` functions as `run_report.py`, so the app and the
+command line produce the same files. Opening a saved report only reads it from S3, so it
+costs nothing.
+
+The report records what it cost to make. Next to the report and its facts, `make_report`
+saves `reports/drivestats/<quarter>_cost.json`, which holds the bytes scanned and the cost
+of each of the four Athena queries, and the input and output tokens and the cost of the
+LLM call. Each quarter therefore has three files in `reports/drivestats/`: the report
+(`<quarter>.md`), the facts it was written from (`<quarter>_facts.json`) and the cost of
+the run (`<quarter>_cost.json`). The folder currently holds the reports for 2025Q1 and
+2025Q2. The 2025Q1 report and its facts are copied into `data/sample_reports/`, while the
+2025Q2 report is kept only in S3. Generating a report again for the same quarter
+overwrites its three files, so the folder never holds two reports for one quarter.
+
+### Questions in plain English: text-to-SQL and SQL-to-text
+
+The question page lets a user ask about the drive data in plain language. Claude writes
+the SQL query and later the answer, but it never runs anything itself. Python code checks
+every query before Athena receives it, and Athena runs each query under a role that can
+only read the drive data.
+
+```mermaid
+flowchart LR
+    Q["Question Input<br/>(Streamlit page)"] --> W["SQL Writer<br/>text to SQL"]
+    K["Schema Context<br/>columns, definitions,<br/>SQL 10–13 examples"] --> W
+    W --> G{"Security Guardrails<br/>G1 SQL Validator"}
+    G -- "rejected" --> V
+    G -- "passes" --> R["Query Runner<br/>Athena workgroup<br/>G2 Scan Cap · G3 Access Policy"]
+    R <--> S[("S3 curated Parquet<br/>db_smart_logs.drivestats")]
+    R --> A["Answer Writer<br/>SQL to text"]
+    A --> V["Results View<br/>answer, SQL, table,<br/>bytes scanned and cost"]
+    V -.-> H[("Query History<br/>S3 asks/drivestats/")]
+```
+
+| Component | Role |
+| --- | --- |
+| Question Input | The Ask a question page (`code/app/pages/ask.py`) collects the user's question and passes it to the SQL Writer. |
+| Schema Context | `build_schema_context` builds the description of the `drivestats` table from its DDL, the SMART glossary and the report queries 10 to 13, so the LLM always sees the actual table and the project's definitions. |
+| SQL Writer | `generate_sql_from_question` sends the question and the Schema Context to Claude and receives one Athena SQL query, plus a note of any assumption. When the data cannot answer the question, it returns the reason instead of a query. |
+| Security Guardrails | Three independent layers, G1 to G3, stop queries that could change data, read other tables or scan too much. They are described under [Security Guardrails](#security-guardrails). |
+| Query Runner | `AthenaQueryRunner` runs the validated query in the `drivestats_query_workgroup` Athena workgroup and returns the result rows, the bytes scanned and the cost. |
+| Answer Writer | `generate_answer_from_rows` sends the question, the SQL query and the result rows to Claude and receives a plain-language answer that uses only numbers from the rows. |
+| Results View | The Ask a question page shows the answer or the reason, the result table, the SQL query and a Query Cost section with the cost of each step. |
+| Query History | `S3QueryHistoryStore` saves a record of every run to S3 under `asks/drivestats/`, so costs can be tracked and past questions can be reused for evaluation. |
+
+Each run ends with one of six statuses. The status is `ok` when Athena ran the query and
+Claude answered. It is `no_sql` when the data cannot answer the question, `rejected` when
+the G1 SQL Validator rejected the query, `stopped` when the G2 Scan Cap stopped it, and
+`failed` when Athena failed it for another reason. It is `no_data` when the query scanned
+0 bytes, because the months it asked for are not loaded. Every status, including the ones
+where no query ran, produces a Results View and a Query History record.
+
+The pipeline logic in `ask_drivestats.py` is a set of plain functions that receive the
+Athena, LLM and S3 adapters as arguments. Only `ask_factory.py` reads the settings and
+builds the adapters, so the tests can pass in fakes and never call AWS or the LLM. The
+full design is in [docs/phase3_plan_adapter.md](docs/phase3_plan_adapter.md).
+
+## Data design
+
+### S3 layout
+
+All data lives in one S3 bucket, whose name is set by `DRIVE_BUCKET` in `.env` and is
+never written in code. Each folder has one job.
+
+| Folder | What it holds |
+| --- | --- |
+| `raw/drivestats/` | This folder holds each quarter's ZIP exactly as Backblaze publishes it, for example `data_Q1_2025.zip`, so a quarter can be converted again without downloading it again. |
+| `curated/drivestats/` | This folder holds one Parquet file per day under `year=YYYY/month=MM/`, for example `year=2025/month=01/2025-01-01.parquet`. The Athena table `drivestats` reads it. |
+| `_manifests/drivestats/` | This folder holds one done-marker per finished quarter, for example `2025Q1.json`. |
+| `reports/drivestats/` | This folder holds each quarter's report, facts and cost record, described under [Quarterly reliability report](#quarterly-reliability-report). |
+| `asks/drivestats/` | This folder holds one Query History record per question, described under [Query History record](#query-history-record). |
+
+### Athena table `drivestats`
+
+The table `db_smart_logs.drivestats` has one row per drive per day. Its DDL,
+`code/athena_sql/07_create_drivestats.sql`, is generated by `gen_drivestats_ddl.py` from
+`docs/smart_attributes.csv`, so every SMART column carries a comment that says what it
+measures.
+
+| Column | Type | What it holds |
+| --- | --- | --- |
+| `date` | DATE | This column holds the day of the snapshot. |
+| `serial_number`, `model` | STRING | These columns identify the drive and its model. |
+| `capacity_bytes` | BIGINT | This column holds the drive's capacity in bytes. |
+| `failure` | INT | This column is 1 on the drive's last working day before it failed, and 0 on every other day. |
+| `smart_<id>_raw`, `smart_<id>_normalized` | DOUBLE | These columns hold the raw value and the vendor's normalized score of each SMART attribute. A missing value is NULL. |
+| `year`, `month` | INT | These are the partition columns, taken from the S3 folder names. |
+
+`zip_to_parquet.py` casts every column to a fixed type before it writes a file, so every
+day has the same schema. In Phase 1, pandas guessed the type of `failure` per file, and
+Athena rejected the whole query with `HIVE_BAD_DATA` when one file stored it as text.
+The table uses partition projection: Athena works out the partition folders from the
+`year` and `month` ranges in the table properties, so a new month needs no
+`MSCK REPAIR TABLE` or Glue crawler before it can be queried.
+
+### Done-marker
+
+The Glue job writes a done-marker to `_manifests/drivestats/<quarter>.json` after every day
+of the quarter has been converted. The marker maps each day to its row count, for example
+`{"2025-01-01": 304957, "2025-01-02": 304842, ...}`. The Lambda reads the newest marker to
+work out which quarter to fetch next, and the Streamlit app lists only quarters that have
+a marker.
+
+### Query History record
+
+The Query History saves one JSON file per question under `asks/drivestats/`. The answer
+and the result rows are not stored, because the saved SQL query reproduces them.
+
+| Field | What it holds |
+| --- | --- |
+| `asked_at_utc` | This field holds the UTC time of the run, which is used to add up the cost by month. |
+| `user_question` | This field holds the question exactly as the user typed it. |
+| `sql_query` | This field holds the SQL query that the SQL Writer returned. |
+| `status` | This field holds one of the six statuses, such as `ok` or `rejected`. |
+| `failure_reason` | This field holds the explanation when the status is not `ok`, and is empty otherwise. |
+| `bytes_scanned`, `cost_usd` | These fields hold the bytes that Athena scanned and the cost of the Athena query at the price set when it ran. |
+| `llm_model_id`, `llm_provider` | These fields hold the model that wrote the SQL and whether it ran on Bedrock or the Claude API, so models can be compared during evaluation. |
+| `sql_writer_input_tokens`, `sql_writer_output_tokens`, `sql_writer_cost_usd` | These fields hold the tokens that the SQL Writer's LLM call used and its cost at the LLM prices set when it ran. |
+| `answer_writer_input_tokens`, `answer_writer_output_tokens`, `answer_writer_cost_usd` | These fields hold the same values for the Answer Writer, and are empty when the Answer Writer did not run. |
+| `total_cost_usd` | This field holds the cost of every step that ran, added up. It is empty when an LLM price is not set. |
+
+Each LLM call's cost is worked out from the token counts that Bedrock and the Claude API
+return with every reply: the input tokens times `LLM_INPUT_PRICE_PER_MTOK`, plus the
+output tokens times `LLM_OUTPUT_PRICE_PER_MTOK`, divided by one million. An LLM call has
+no minimum charge, while Athena bills at least 10 MB per query.
+
+## Interface design
+
+### Ingest pipeline interfaces
+
+The ingest pipeline's parts pass work to each other through a few small, fixed inputs.
+The bucket name always arrives as a setting, never as a value in the code.
+
+| Interface | What passes through it |
+| --- | --- |
+| Backblaze download | The Lambda downloads `https://f001.backblazeb2.com/file/Backblaze-Hard-Drive-Data/data_Q<n>_<year>.zip`, for example `data_Q1_2025.zip`. An HTTP 404 response means the quarter is not published yet, and the Lambda returns `{"quarter": "2025Q3", "status": "not published yet"}`. |
+| Lambda event | EventBridge Scheduler sends an empty event `{}`, and the Lambda works out the next quarter from the done-markers. A manual run can send `{"quarter": "2017Q1"}` to fetch one quarter. After a download, the Lambda returns `{"quarter": ..., "status": "ingested", "glue_run": <run ID>}`. |
+| Lambda environment variables | `DRIVE_BUCKET` names the bucket, `GLUE_JOB` names the Glue job to start, and `START_AFTER` names the quarter before the first one to load, which is used only when no done-marker exists yet. |
+| Glue job parameters | The Lambda starts the Glue job with `--bucket` and `--quarter`. A test run can add `--max_files` to convert only the first few days. |
+
+### Report interfaces
+
+`make_report(athena, llm, quarter, sql_dir, smart_csv, model_id, workgroup, ...)` in
+`drive_report.py` receives the Athena and LLM clients, the model ID and the workgroup as
+arguments, and returns the report, its facts and its cost. `save_report` and
+`load_report` write and read the three report files in `reports/drivestats/`. Because the
+module reads no settings itself, `run_report.py` and the Quarterly report page call the
+same functions, and the tests pass in dummy clients. On the command line,
+`run_report.py --quarter 2025Q1` makes and saves one quarter's report, and `--no-save`
+only prints it.
+
+### Security Guardrails
+
+The SQL query comes from an LLM working from a user's question, so neither the question
+nor the query is trusted. Each guardrail is enforced in a different place, so a failure in
+one does not remove the others.
+
+| Guardrail | What it enforces | Where |
+| --- | --- | --- |
+| G1 SQL Validator | The validator runs before Athena receives the query. The query must be a single `SELECT` or `WITH` statement, read only `db_smart_logs.drivestats` and filter on `year`. The validator rejects `SELECT *` and adds a `LIMIT` when one is missing. It parses the SQL with sqlglot, because text pattern checks can be bypassed with comments or nested queries. | `validate_sql_query` in `ask_drivestats.py` |
+| G2 Scan Cap | The Athena workgroup stops any query that scans more than 1 GB. The workgroup overrides client-side settings, so the app cannot raise or remove the cap. | Athena workgroup `drivestats_query_workgroup` |
+| G3 Access Policy | The app's IAM role can only run queries in that workgroup, read the `drivestats` table and its files, write Athena results and write Query History records. It cannot change data or read other tables, even if a query gets past G1. | IAM role `drivestats_query_role` |
+
+## Component design
+
+### Ingest and report modules
+
+Each module keeps its main logic apart from where it runs, so the same function runs on a
+laptop, in Glue, in a Lambda and in the tests.
+
+| Module | What it does |
+| --- | --- |
+| `zip_to_parquet.py` | This module reads each daily CSV straight from the quarter ZIP, casts every column to its fixed type in `fix_dtypes`, and writes one Parquet file per day to a local folder or to S3. It runs both on a laptop and inside the Glue job, so it works on Python 3.12 and on Glue's Python 3.9 with pandas 1.4.2. |
+| `glue_convert_quarter.py` | This Glue entry script reads the job parameters, calls `zip_to_parquet` on the quarter's ZIP in S3 and writes the done-marker last. `zip_to_parquet.py` must be uploaded to S3 and listed in the job's `--extra-py-files`, so Glue can import it. |
+| `check_and_ingest.py` | This Lambda works out the next quarter with `last_done` and `next_quarter`, streams the ZIP from Backblaze to S3 and starts the Glue job without waiting for it. |
+| `gen_drivestats_ddl.py` | This script writes `07_create_drivestats.sql` from `docs/smart_attributes.csv`, so the table's column comments always match the SMART glossary. |
+| `drive_report.py` | This module runs the report queries, builds the prompt, calls the model and saves or loads the report files. It has no UI code and does not import `config`. |
+
+### Repository layout
+
+```
+drive_analysis/
+├── README.md
+├── CLAUDE.md                        # working rules and code conventions
+├── requirements.txt                 # pinned Python packages (pip freeze)
+├── .env.example                     # copy to .env, set DRIVE_BUCKET and the report settings
+├── code/
+│   ├── athena_sql/                  # run in Athena in this order
+│   │   ├── 01_create_db_smart_logs.sql              # database db_smart_logs
+│   │   ├── 02_create_ext_tbl_smart_log.sql          # Phase 1: CSV table over raw/
+│   │   ├── 03_csv_sel_drv_fail.sql                  # Phase 1: failed drives, CSV table
+│   │   ├── 04_create_ext_tbl_curated.sql            # Phase 1: Parquet table curated_temp
+│   │   ├── 05_parq_sel_drv_fail.sql                 # Phase 1: same query, Parquet table
+│   │   ├── 06_compare_failure_cnt_csv_parquet.sql   # Phase 1: EXCEPT check, expects 0 rows
+│   │   ├── 07_create_drivestats.sql                 # Phase 2: partitioned drivestats table
+│   │   ├── 08_partition_test_date_only.sql          # Phase 2 experiment: query A, date filter only
+│   │   ├── 09_partition_test_with_partition.sql     # Phase 2 experiment: query B, plus year and month
+│   │   └── 10_ to 13_report_*.sql                   # report: facts for one quarter
+│   ├── scripts/
+│   │   ├── config.py                # local paths and settings
+│   │   ├── to_parquet.ipynb         # prototyping only (Phase 1): CSV → typed Parquet
+│   │   ├── zip_to_parquet.py        # Phase 2: quarter ZIP → one Parquet file per day
+│   │   ├── zip_to_parquet.ipynb     # prototyping only: notebook version of zip_to_parquet.py
+│   │   ├── glue_convert_quarter.py  # Phase 2: Glue job entry script
+│   │   ├── check_and_ingest.py      # Phase 2: Lambda that checks for and downloads new quarters
+│   │   ├── gen_drivestats_ddl.py    # Phase 2: writes 07_create_drivestats.sql
+│   │   ├── drive_report.py          # report: Athena facts, then Claude-written text
+│   │   ├── run_report.py            # report: command line, saves the report to S3
+│   │   ├── ask_drivestats.py        # Phase 3: SQL Writer, G1 SQL Validator, Answer Writer
+│   │   ├── ask_types.py             # Phase 3: statuses, result types and LLM reply type
+│   │   ├── adapters.py              # Phase 3: Athena, LLM and Query History adapters
+│   │   ├── ask_factory.py           # Phase 3: reads the settings and builds the adapters
+│   │   ├── run_sql_writer.py        # Phase 3: sample questions to SQL only, nothing runs in Athena
+│   │   └── run_ask.py               # Phase 3: questions end to end from the command line
+│   ├── app/
+│   │   ├── streamlit_app.py         # Streamlit app entry point: page menu and sidebar
+│   │   ├── common.py                # sidebar, glossary and cost table shared by both pages
+│   │   └── pages/
+│   │       ├── report.py            # Quarterly report page
+│   │       └── ask.py               # Phase 3: Ask a question page
+│   ├── test/                        # pytest code/test -v
+│   └── tests/                       # Phase 3 tests: pytest code/tests -v
+├── data/                            # local copies of the data
+│   ├── csv/                         # sample daily CSV files
+│   ├── manifest/drivestats/         # done-markers copied from S3
+│   ├── parquet/                     # local Parquet output (year=*/ not committed)
+│   ├── sample_reports/              # sample report and the facts it was written from
+│   └── zip/                         # quarter ZIPs (not committed)
+└── docs/
+    ├── phase2_plan.md               # Phase 2 plan
+    ├── phase3_plan_adapter.md       # Phase 3 plan (copy of the Claude Doc)
+    └── smart_attributes.csv         # SMART attribute names and meanings
+```
+
+## User interface design
+
+The Streamlit app is called Drive Reliability Explorer and runs locally. It has two
+pages, Quarterly report and Ask a question, which the user picks in the sidebar menu. The
+sidebar is shared by both pages. It shows the loaded quarters, how the open page's content
+is generated, key terms and the SMART attributes, with a searchable list of every
+attribute.
+
+```text
++ Sidebar ----------------+  + Ask a question --------------------------------+
+| Drive Reliability       |  | Instruction line                               |
+| Explorer                |  | Try an example:  (pill)  (pill)  (pill)        |
+|  Quarterly report       |  | +- Question ---------------------------------+ |
+|  Ask a question         |  | |                                            | |
+| Data loaded: 2025Q1     |  | +--------------------------------------------+ |
+| v How answers are       |  | [ Ask ]                                        |
+|   generated (steps)     |  | +- [Answered] badge -------------------------+ |
+| Key terms               |  | | Answer text                                | |
+| > SMART attributes      |  | +--------------------------------------------+ |
++-------------------------+  | [ Result table ]  [ SQL query ]   (tabs)       |
+                             | > Query Cost                                   |
+                             +------------------------------------------------+
+```
+
+The Quarterly report page, which came before the question page, uses the same sidebar:
+
+```text
++ Quarterly Drive Reliability Report ----------------------------------+
+| Instruction line                                                     |
+| Quarter: [ 2025Q2 · Apr–Jun 2025  v ]      [ Regenerate report ]     |
+| [ Drive-days ] [ Average drives per day ] [ Failures ] [ AFR ]       |
+| +- Report ---------------------------------------------------------+ |
+| | Report text written by Claude                                    | |
+| +------------------------------------------------------------------+ |
+| > Facts behind this report                                           |
+| > Query Cost                                                         |
+| Want to know something the report does not cover?                    |
+| [ Ask your own question ]                                            |
++----------------------------------------------------------------------+
+```
+
+1. On Ask a question, the user clicks an example question or types one, and selects Ask.
+2. The page shows a coloured status badge with the answer or the reason. For an answer,
+   the Result table and SQL query tabs follow.
+3. The Query Cost section at the bottom lists each step's bytes scanned or tokens, its
+   cost and the total.
+4. On Quarterly report, the user picks a quarter to read its saved report under four
+   headline tiles, followed by Facts behind this report and Query Cost. Regenerate report
+   writes a new one, and Ask your own question opens the question page.
+
+Every badge and section has a text label besides its colour and icon, so no meaning
+depends on colour alone.
+
+## Assumptions and dependencies
+
+### Python environment setup
+
+The notebooks and scripts run in a virtual environment (`.venv/`): a project-local
+copy of Python with its own packages, so this project's versions never clash with
+other projects. Built with Python 3.12 on macOS.
+
+1. **Create the environment** in the project folder:
+   ```bash
+   python3 -m venv .venv
+   ```
+2. **Activate it** (the prompt then starts with `(.venv)`):
+   ```bash
+   source .venv/bin/activate
+   ```
+3. **Install the pinned packages:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+   In Jupyter or VS Code, select `.venv` as the notebook kernel.
+4. **Set the bucket name:** copy `.env.example` to `.env` and set `DRIVE_BUCKET`.
+   `.env` is never committed, so the bucket name and API keys stay out of Git.
+   The report needs a few more settings, listed in
+   [Run the report](#run-the-report).
+
+#### Day to day
+
+| Task | Command |
+| --- | --- |
+| Activate in a terminal | `source .venv/bin/activate` |
+| Install a new package | `%pip install <name>` in the notebook, or `pip install <name>` in an activated terminal |
+| Update the package list | `pip freeze > requirements.txt` |
+| Run the tests | `pytest code/test code/tests -v` |
+| Make a report | `python code/scripts/run_report.py --quarter 2025Q1` |
+| Ask a question from the command line | `python code/scripts/run_ask.py --question "<question>"` |
+| Start the app | `streamlit run code/app/streamlit_app.py` |
+| Leave the environment | `deactivate` |
+| Start over if it breaks | Delete `.venv/` and repeat Steps 1–3, or use `pip install -r requirements.txt` |
+
+### Run the report
 
 1. Set the report settings in `.env` (see `.env.example`):
    ```
@@ -177,9 +578,65 @@ AWS account was still 0. Switching back to Bedrock needs no code change.
 A report costs about one US cent in model tokens with Claude Haiku, plus a few Athena
 queries over one quarter of data.
 
-## Development phases
+### Ask a question
+
+The question page needs AWS resources that Phase 3 build step 3 created: the Athena
+workgroup `drivestats_query_workgroup` with its 1 GB scan cap, and the IAM role
+`drivestats_query_role` with its policy. The AWS profile `drivestats-query` in
+`~/.aws/config` lets local code act as that role. The profile lives outside the
+repository, so the account ID in it is never committed.
+
+1. Besides the report settings, set these in `.env` (see `.env.example`):
+   ```
+   ASK_AWS_PROFILE=drivestats-query
+   ASK_WORKGROUP=drivestats_query_workgroup
+   ATHENA_PRICE_PER_TB=5.00
+   LLM_INPUT_PRICE_PER_MTOK=0.10
+   LLM_OUTPUT_PRICE_PER_MTOK=0.50
+   ```
+   The question page refuses to start when `ASK_AWS_PROFILE` is empty, so SQL written by
+   the LLM never runs without the G3 Access Policy. When a price is empty, the tokens and
+   bytes are still recorded, but the cost shows as "price not set".
+2. From the project root, with `.venv` active, run one of these:
+   ```bash
+   python code/scripts/run_ask.py                                      # three check questions
+   python code/scripts/run_ask.py --question "How many drives failed in March 2025?"
+   streamlit run code/app/streamlit_app.py                             # Ask a question page
+   ```
+
+Each question makes two LLM calls and one Athena query. The costs shown are estimates
+from the prices set in `.env`, not from AWS or Anthropic billing data.
+
+## Development phases (step by step execution)
 
 The project is built in phases. Each phase starts from what the previous phase delivered and ends with a review.
+
+### Phase 3: questions in plain English (in progress)
+
+#### Background and goals
+
+The quarterly report answers four fixed questions. Phase 3 lets a user ask their own
+questions about the drive data in plain language, without writing SQL. Claude writes the
+SQL query from the question, and after Athena runs it, Claude writes the answer from the
+result rows. Because the query comes from an LLM working from a user's question, it must
+pass three guardrails before it runs, and every run records its cost.
+
+Exit gate: 15 to 20 test questions with known correct answers run once each, and every
+answer, query, bytes scanned and cost is recorded. The full plan is in
+[docs/phase3_plan_adapter.md](docs/phase3_plan_adapter.md).
+
+#### Progress
+
+| Step | Status | Code |
+| --- | --- | --- |
+| 1 Types, Schema Context, LLM clients and SQL Writer | Done | `code/scripts/ask_types.py`, `code/scripts/ask_drivestats.py`, `code/scripts/adapters.py`, `code/scripts/run_sql_writer.py` |
+| 2 G1 SQL Validator | Done | `validate_sql_query` in `ask_drivestats.py`, `code/tests/test_validate_sql_query.py` |
+| 3 G2 Scan Cap and G3 Access Policy | Done | Athena workgroup and IAM role, checked by `code/tests/test_aws_setup.py` |
+| 4 Query Runner and Answer Writer | Done | `AthenaQueryRunner` in `adapters.py`, `answer_user_question` in `ask_drivestats.py`, `code/scripts/run_ask.py` |
+| 5 Wiring, Question Input, Results View and Query History | Built, in review | `code/scripts/ask_factory.py`, `S3QueryHistoryStore` in `adapters.py`, `code/app/pages/ask.py` |
+| 6 Evaluation and documentation | To do | 15 to 20 test questions with known answers |
+
+**Next:** the review of build step 5, then the evaluation run of build step 6.
 
 ### Phase 2: automated ingest (ongoing)
 
@@ -287,8 +744,6 @@ it in place, and to measure how much converting CSV to Parquet reduces the data 
 query scans. Every step was manual: files were uploaded by hand, converted on a laptop
 and queried as CSV and Parquet tables.
 
-#### Architecture
-
 ```mermaid
 flowchart LR
     A[Backblaze Drive Stats<br/>daily CSV files] -->|manual upload| B[(S3 raw/<br/>CSV)]
@@ -360,7 +815,7 @@ Prerequisites: an AWS account, the Python environment below, and the AWS CLI
 
 Estimated cost for the prototype: under USD 0.30 (S3 storage plus a few dozen Athena queries).
 
-## Roadmap
+### Roadmap
 
 - [x] Phase 1: working prototype
 - [x] Phase 2: automated ingest with EventBridge Scheduler, Lambda and a Glue job, with data partitioned by date
@@ -369,88 +824,34 @@ Estimated cost for the prototype: under USD 0.30 (S3 storage plus a few dozen At
 - [ ] Phase 4 (tentative, still being planned): full history, schema-change handling, least-privilege IAM, CloudWatch alerts
 - [ ] Phase 5 (tentative, still being planned): Terraform for every resource, and a dashboard of failure rates and SMART trends
 
-## Repository layout
+## Terminologies (Glossary)
 
-```
-drive_analysis/
-├── README.md
-├── CLAUDE.md                        # working rules and code conventions
-├── requirements.txt                 # pinned Python packages (pip freeze)
-├── .env.example                     # copy to .env, set DRIVE_BUCKET and the report settings
-├── code/
-│   ├── athena_sql/                  # run in Athena in this order
-│   │   ├── 01_create_db_smart_logs.sql              # database db_smart_logs
-│   │   ├── 02_create_ext_tbl_smart_log.sql          # Phase 1: CSV table over raw/
-│   │   ├── 03_csv_sel_drv_fail.sql                  # Phase 1: failed drives, CSV table
-│   │   ├── 04_create_ext_tbl_curated.sql            # Phase 1: Parquet table curated_temp
-│   │   ├── 05_parq_sel_drv_fail.sql                 # Phase 1: same query, Parquet table
-│   │   ├── 06_compare_failure_cnt_csv_parquet.sql   # Phase 1: EXCEPT check, expects 0 rows
-│   │   ├── 07_create_drivestats.sql                 # Phase 2: partitioned drivestats table
-│   │   ├── 08_partition_test_date_only.sql          # Phase 2 experiment: query A, date filter only
-│   │   ├── 09_partition_test_with_partition.sql     # Phase 2 experiment: query B, plus year and month
-│   │   └── 10_ to 13_report_*.sql                   # report: facts for one quarter
-│   ├── scripts/
-│   │   ├── config.py                # local paths and settings
-│   │   ├── to_parquet.ipynb         # prototyping only (Phase 1): CSV → typed Parquet
-│   │   ├── zip_to_parquet.py        # Phase 2: quarter ZIP → one Parquet file per day
-│   │   ├── zip_to_parquet.ipynb     # prototyping only: notebook version of zip_to_parquet.py
-│   │   ├── glue_convert_quarter.py  # Phase 2: Glue job entry script
-│   │   ├── check_and_ingest.py      # Phase 2: Lambda that checks for and downloads new quarters
-│   │   ├── gen_drivestats_ddl.py    # Phase 2: writes 07_create_drivestats.sql
-│   │   ├── drive_report.py          # report: Athena facts, then Claude-written text
-│   │   └── run_report.py            # report: command line, saves the report to S3
-│   ├── app/
-│   │   └── streamlit_app.py         # report: Streamlit app (run locally)
-│   └── test/                        # pytest code/test -v
-├── data/                            # local copies of the data
-│   ├── csv/                         # sample daily CSV files
-│   ├── manifest/drivestats/         # done-markers copied from S3
-│   ├── parquet/                     # local Parquet output (year=*/ not committed)
-│   ├── sample_reports/              # sample report and the facts it was written from
-│   └── zip/                         # quarter ZIPs (not committed)
-└── docs/
-    ├── phase2_plan.md               # Phase 2 plan
-    └── smart_attributes.csv         # SMART attribute names and meanings
-```
-
-## Python environment setup
-
-The notebooks and scripts run in a virtual environment (`.venv/`): a project-local
-copy of Python with its own packages, so this project's versions never clash with
-other projects. Built with Python 3.12 on macOS.
-
-1. **Create the environment** in the project folder:
-   ```bash
-   python3 -m venv .venv
-   ```
-2. **Activate it** (the prompt then starts with `(.venv)`):
-   ```bash
-   source .venv/bin/activate
-   ```
-3. **Install the pinned packages:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-   In Jupyter or VS Code, select `.venv` as the notebook kernel.
-4. **Set the bucket name:** copy `.env.example` to `.env` and set `DRIVE_BUCKET`.
-   `.env` is never committed, so the bucket name and API keys stay out of Git.
-   The report needs a few more settings, listed in
-   [Run the report](#run-the-report).
-
-### Day to day
-
-| Task | Command |
+| Term | Meaning |
 | --- | --- |
-| Activate in a terminal | `source .venv/bin/activate` |
-| Install a new package | `%pip install <name>` in the notebook, or `pip install <name>` in an activated terminal |
-| Update the package list | `pip freeze > requirements.txt` |
-| Run the tests | `pytest code/test -v` |
-| Make a report | `python code/scripts/run_report.py --quarter 2025Q1` |
-| Start the report app | `streamlit run code/app/streamlit_app.py` |
-| Leave the environment | `deactivate` |
-| Start over if it breaks | Delete `.venv/` and repeat Steps 1–3, or use `pip install -r requirements.txt` |
+| Done-marker | A done-marker is the JSON file that the Glue job writes to `_manifests/drivestats/` after it has converted every day of a quarter. |
+| Partition projection | Partition projection is an Athena table setting that works out the partition folders from value ranges in the table properties, so new months need no catalog update. |
+| Text-to-SQL | Text-to-SQL is the step in which the LLM turns a question in plain language into an SQL query. |
+| SQL-to-text | SQL-to-text is the step in which the LLM turns the rows that a query returned into an answer in plain language. |
+| Schema Context | The Schema Context is the description of the table, its definitions and its example queries that the SQL Writer sends to the LLM. |
+| G1 SQL Validator | The G1 SQL Validator is the check in Python that rejects any query that is not read-only, reads another table or lacks a `year` filter, and adds a LIMIT when one is missing. |
+| G2 Scan Cap | The G2 Scan Cap is the Athena workgroup setting that stops any query after it scans 1 GB. |
+| G3 Access Policy | The G3 Access Policy is the IAM role policy that lets the question page's queries only read the drive data and write their results. |
+| Athena workgroup | An Athena workgroup is a named group of Athena settings that holds the scan cap and the results location for its queries. |
+| Token | A token is the unit an LLM reads and writes, about three quarters of an English word. LLM calls are billed per token. |
+| Query History | The Query History is the set of JSON records in S3 of every question asked, with its query, status, tokens and costs. |
+| Adapter | An adapter is a class that wraps one external service, such as Athena or the LLM, so the service can be swapped or replaced by a fake in tests. |
 
-## Data source
+## References
+
+- [Phase 3 plan](https://claude.ai/artifact/7GGJy7Zk8wvb2rD3xce4to) is the Claude Doc that
+  describes the question page in full. A copy is in
+  [docs/phase3_plan_adapter.md](docs/phase3_plan_adapter.md).
+- [Amazon Athena pricing](https://aws.amazon.com/athena/pricing/) is the source of
+  `ATHENA_PRICE_PER_TB`.
+- [Amazon Bedrock pricing](https://aws.amazon.com/bedrock/pricing/) is the source of the
+  LLM prices when `LLM_PROVIDER` is `bedrock`.
+
+### Data source
 
 Hard drive data and statistics © Backblaze, from the
 [Backblaze Drive Stats dataset](https://www.backblaze.com/cloud-storage/resources/hard-drive-test-data),

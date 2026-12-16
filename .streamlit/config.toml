@@ -1,0 +1,7 @@
+# Streamlit reads this file when the app is started from the project root
+# (streamlit run code/app/streamlit_app.py), so start it from there.
+
+[theme]
+# Blue for primary buttons, selected pills and tabs. Streamlit's default is red,
+# which would look like the red "Query failed" badge.
+primaryColor = "#1F6FEB"

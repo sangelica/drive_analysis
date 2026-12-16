@@ -1,28 +1,46 @@
 # Drive Reliability Data Lake — Phase 2 Proposal
 
-> Copied from the Claude Doc https://claude.ai/artifact/965206f0-22f0-468e-8a5b-a8cc16841abb on 2026-12-05 (doc revision 35). The doc is the source of truth; its two architecture diagrams are only in the doc, and the checklist links point to this file's headings.
+> Copied from the Claude Doc https://claude.ai/artifact/965206f0-22f0-468e-8a5b-a8cc16841abb on 2026-12-15 (doc revision 52). The doc is the source of truth; its two architecture diagrams are only in the doc, and the checklist links point to this file's headings.
 
 Nov 3, 2026 · @Angel
 
+**Contents**
+
+- [Progress](#progress)
+- [Checklist by phase](#checklist-by-phase)
+- [Goal and scope](#goal-and-scope)
+- [Key design decisions](#key-design-decisions)
+- [Architecture](#architecture)
+- [Step-by-step build](#step-by-step-build)
+  - [2.1 Convert script, run locally](#21-convert-script-run-locally)
+  - [2.2 Same script as a Glue Python shell job](#22-same-script-as-a-glue-python-shell-job)
+  - [2.3 Partitioned Athena table](#23-partitioned-athena-table)
+  - [2.4 Lambda: check for a new quarter and download it](#24-lambda-check-for-a-new-quarter-and-download-it)
+  - [2.5 Weekly schedule](#25-weekly-schedule)
+  - [2.6 End-to-end gate test](#26-end-to-end-gate-test)
+- [Security in Phase 2](#security-in-phase-2)
+- [Cost dry run](#cost-dry-run)
+- [Risks and open questions](#risks-and-open-questions)
+- [Glossary additions](#glossary-additions)
+- [To-do list (deferred items)](#to-do-list-deferred-items)
+
 ## Progress
 
-Checked on 5 December 2026: local repo (branch `main`), S3 bucket, IAM and Glue. Step 2.1's code is done and tested; step 2.2 is next, starting with the input ZIP, the IAM role and the Glue job.
+Checked on 15 December 2026 against the local repo (branch `main`) and the README's Phase 2 progress table. Steps 2.1 to 2.5 are done. In step 2.6, the pipeline has run once end to end with nobody at the keyboard, and the re-run check for duplicate rows is still to do.
 
 | Step | Status | Evidence |
 | --- | --- | --- |
-| 2.1 Convert locally | **Code done, full run pending** | Fixes 1–4 and 6 done; both tests pass; 2 of 91 days converted locally; changes staged, not committed; `3dfbdc0` not pushed |
-| 2.2 Glue job | **In progress** | Entry script `code/scripts/glue_convert_quarter.py` written; both scripts uploaded to `scripts/`; input ZIP, IAM role and Glue job not created |
-| 2.3 Athena table | Not started | — |
-| 2.4 Lambda | Not started | — |
-| 2.5 Schedule | Not started | — |
-| 2.6 Gate test | Not started | — |
+| 2.1 Convert locally | **Done** | `code/scripts/zip_to_parquet.py` converts all 91 days of Q1 2016, and `code/test/test_zip_to_parquet.py` passes. |
+| 2.2 Glue job | **Done** | `code/scripts/glue_convert_quarter.py` runs as the Glue job `drivestats-convert`. The full-quarter `ExecutionTime` is not yet recorded. |
+| 2.3 Athena table | **Done** | `code/scripts/gen_drivestats_ddl.py` generates `code/athena_sql/07_create_drivestats.sql`, which creates the `drivestats` table with partition projection. The pruning scan sizes are not yet recorded. |
+| 2.4 Lambda | **Done** | `code/scripts/check_and_ingest.py` is the `check_and_ingest` Lambda, and `code/test/test_check_and_ingest.py` passes. |
+| 2.5 Schedule | **Done** | EventBridge Scheduler runs the Lambda weekly. It was set up in the AWS console. |
+| 2.6 Gate test | **Mostly done** | Q1 2017 flowed from Backblaze to an Athena query result unattended. The re-run check for duplicate rows is still to do. |
 
 **Repo snapshot**
 
-- **Commits:** `50de802` (Phase 1, on GitHub) and `3dfbdc0` "Phase 2: Process zip locally…" (local only, 1 ahead of `origin/main`).
-- **Staged, not committed:** `.env.example`, `.gitignore` (ignores `data/zip/`, `.claude/`, `*.code-workspace`), `CLAUDE.md`, `config.py`, `zip_to_parquet.py`, `code/test/test_zip_to_parquet.py`, `docs/phase2_plan.md`, `requirements.txt`, and the removal of the tracked `data/zip/data_Q1_2016/2016-01-01.csv`.
-- **Not staged:** `code/scripts/glue_convert_quarter.py` (new) and later edits to `.env.example`, `CLAUDE.md` and `config.py` (`RAW_PREFIX` → `raw/drivestats/`).
-- **S3:** `raw/drivestats/` holds only `test_zip.zip` (5.7 MB); `scripts/` holds both `.py` files; `curated/drivestats/` and `_manifests/` are empty.
+- **Commits:** The Phase 2 work is committed and on GitHub, from `3dfbdc0` (local conversion) to `7ba23e1` (README update and the `drivestats` table DDL).
+- **Since Phase 2:** Later commits on `main` hold the quarterly reliability report and Phase 3, the question page.
 
 ## Checklist by phase
 
@@ -31,29 +49,29 @@ Tick each item when it's done. Each step's title links to its details further do
 ### Phase 2: automate ingest
 
 - **[2.1 Convert the data locally](#21-convert-script-run-locally)**
-  - [ ] Add `data/parquet/year=*/` and `*.swp` to `.gitignore`, because the full local run writes about 310 MB of Parquet files there.
-  - [ ] Convert all 91 days of Q1 2016 locally with `python code/scripts/zip_to_parquet.py --zip data_Q1_2016.zip --max-files 0 --no-upload`.
-  - [ ] Check that `failure` reads back as `int32` and every `smart_*` column as `double`.
-  - [ ] Commit the staged changes, then push `3dfbdc0` and the new commit to GitHub.
+  - [x] Add `data/parquet/year=*/` and `*.swp` to `.gitignore`, because the full local run writes about 310 MB of Parquet files there.
+  - [x] Convert all 91 days of Q1 2016 locally with `python code/scripts/zip_to_parquet.py --zip data_Q1_2016.zip --max-files 0 --no-upload`.
+  - [x] Check that `failure` reads back as `int32` and every `smart_*` column as `double`.
+  - [x] Commit the staged changes, then push `3dfbdc0` and the new commit to GitHub.
 - **[2.2 Run the conversion as a Glue job](#22-same-script-as-a-glue-python-shell-job)**
   - [x] Upload the input ZIP to `raw/drivestats/` in S3 (Step 2).
   - [x] Upload `glue_convert_quarter.py` and `zip_to_parquet.py` to `scripts/` in S3 (Step 3).
   - [x] Create the IAM role `drivestats-glue-role` with its trust and permission policies (Step 4).
-  - [ ] Create the Glue job `drivestats-convert` (Step 5).
-  - [ ] Run a 2-day test and check the pandas and pyarrow versions in the log (Step 6).
+  - [x] Create the Glue job `drivestats-convert` (Step 5).
+  - [x] Run a 2-day test and check the pandas and pyarrow versions in the log (Step 6).
   - [ ] Run the full quarter and record `ExecutionTime` for the cost table (Step 7).
-  - [ ] Commit `glue_convert_quarter.py` to Git.
+  - [x] Commit `glue_convert_quarter.py` to Git.
 - **[2.3 Create the partitioned Athena table](#23-partitioned-athena-table)**
-  - [ ] Create the `drivestats` table with partition projection.
+  - [x] Create the `drivestats` table with partition projection.
   - [ ] Run the pruning queries and record how much data each one scans.
 - **[2.4 Build the Lambda that checks for and downloads new quarters](#24-lambda-check-for-a-new-quarter-and-download-it)**
-  - [ ] Build the `check_and_ingest` Lambda function.
-  - [ ] Test that it reports "not yet" on a 404 and downloads a quarter that exists.
+  - [x] Build the `check_and_ingest` Lambda function.
+  - [x] Test that it reports "not yet" on a 404 and downloads a quarter that exists.
 - **[2.5 Schedule the weekly check](#25-weekly-schedule)**
-  - [ ] Delete the `2016Q1` test done-marker and set `START_AFTER`.
-  - [ ] Create the schedule that runs the Lambda every Monday at 09:00 Sydney time.
+  - [x] Delete the `2016Q1` test done-marker and set `START_AFTER`.
+  - [x] Create the schedule that runs the Lambda every Monday at 09:00 Sydney time.
 - **[2.6 Run the end-to-end gate test](#26-end-to-end-gate-test)**
-  - [ ] Confirm that Q1 2017 flows from Backblaze to an Athena query result with nobody at the keyboard.
+  - [x] Confirm that Q1 2017 flows from Backblaze to an Athena query result with nobody at the keyboard.
   - [ ] Confirm that re-running the pipeline adds no duplicate rows.
 
 ### Later phases
@@ -112,11 +130,11 @@ The Lambda and Glue limits above are from AWS's documentation, linked under Sour
 
 **Before (Phase 1).** You downloaded, converted, uploaded and created tables by hand; the only code ran on your Mac.
 
-&#91;embedded content: Before · Phase 1 prototype, manual steps\]
+*Diagram: Phase 1: every step ran by hand (Before · Phase 1 prototype, manual steps)*
 
 **After (Phase 2).** Lambda and Glue (highlighted) replace every manual step, and S3 gains partitioned folders and done-markers.
 
-&#91;embedded content: Phase 2 architecture · schedule to Athena, step numbers on each box\]
+*Diagram: Each new quarter flows to Athena with no manual steps (Phase 2 architecture · schedule to Athena, step numbers on each box)*
 
 Once a week the Lambda checks the done-markers to find the next quarter, and tries to download it from Backblaze. If the file exists, the Lambda saves the ZIP to `raw/` and starts the Glue job. The job writes one Parquet file per day under `curated/`, then writes the done-marker, and Athena can query the new months straight away.
 
@@ -151,7 +169,7 @@ Phase 1's notebook converted one CSV at a time and let pandas guess each column'
 - **S3 key and deterministic key:** an S3 key is an object's full path inside a bucket. A deterministic key is computed only from the input (the day), so a re-run writes the same key and overwrites the file instead of adding a copy.
 - **Optional targets:** `zip_to_parquet()` takes an optional local folder and an optional S3 prefix; `None` skips that target. Locally you can use both; Glue passes only the S3 prefix. The conversion logic is identical either way.
 
-**Build (in progress):** `code/scripts/zip_to_parquet.py`, with paths and settings from `code/scripts/config.py`. This replaces the planned `code/glue/convert_quarter.py`. Instead of a `write` callback, `zip_to_parquet()` takes two optional targets: a local folder (`parquet_file_path`) and an S3 prefix (`s3_prefix`).
+**Build (done):** `code/scripts/zip_to_parquet.py`, with paths and settings from `code/scripts/config.py`. This replaces the planned `code/glue/convert_quarter.py`. Instead of a `write` callback, `zip_to_parquet()` takes two optional targets: a local folder (`parquet_file_path`) and an S3 prefix (`s3_prefix`).
 
 | Function | Job | Input → output |
 | --- | --- | --- |
@@ -172,15 +190,15 @@ Phase 1's notebook converted one CSV at a time and let pandas guess each column'
 - [x] **Accept an open file, not only a path.** The log line no longer calls `Path(zip_file_path).name`; a run on an open file returned the manifest.
 - [x] **Make the module importable without `.env`.** `from config import …` sits inside `main()`; `bucket` defaults to `None`.
 - [x] **Use the planned S3 prefix.** `CURATED_PREFIX` defaults to `curated/drivestats/`; S3 holds no stray objects under `curated/year=2016/`.
-- [ ] **Convert the full quarter locally** (91 days, `--max-files 0`), then run the tests.
+- [x] **Convert the full quarter locally** (91 days, `--max-files 0`), then run the tests.
 - [x] **Tidy up:** debug `print` and commented-out PyArrow block removed; `pytest` in `requirements.txt`.
 
 **Repo hygiene before the next commit**
 
 - [x] Add `data/zip/` and `.claude/` to `.gitignore` (staged).
-- [ ] Commit `.env.example`, `CLAUDE.md`, `docs/phase2_plan.md` and `code/test/` (staged, not committed).
+- [x] Commit `.env.example`, `CLAUDE.md`, `docs/phase2_plan.md` and `code/test/` (staged, not committed).
 - [x] Fix `CLAUDE.md`'s path to `code/scripts/config.py`.
-- [ ] Push `3dfbdc0` and the follow-up commit after review.
+- [x] Push `3dfbdc0` and the follow-up commit after review.
 
 **Dry run** for one ZIP member:
 
